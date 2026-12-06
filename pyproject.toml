@@ -1,0 +1,56 @@
+[build-system]
+requires = ["setuptools>=61", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "robust-decision-tree"
+version = "0.2.1"
+description = "Stabilized single decision tree (MinimaxSplit, cyclic features, Hoeffding, optional GOSDT) with a scikit-learn API."
+readme = "README.md"
+requires-python = ">=3.9"
+license = "MIT"
+authors = [{ name = "Robust Decision Tree Project" }]
+keywords = [
+  "decision-tree",
+  "sklearn",
+  "minimax",
+  "gosdt",
+  "robust",
+  "ensemble",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.9",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+dependencies = [
+  "numpy>=1.20",
+  "scikit-learn>=1.2",
+]
+
+[project.optional-dependencies]
+gosdt = ["gosdt>=1.0.0", "pandas>=2.0"]
+dev = ["pytest>=7", "pandas>=2.0", "build>=1.0", "twine>=4.0"]
+all = ["robust-decision-tree[gosdt,dev]"]
+
+[project.urls]
+Homepage = "https://github.com/ghostintheshellarise/RobustDecisionTree"
+Documentation = "https://github.com/ghostintheshellarise/RobustDecisionTree#readme"
+Source = "https://github.com/ghostintheshellarise/RobustDecisionTree"
+Issues = "https://github.com/ghostintheshellarise/RobustDecisionTree/issues"
+# Optional after PyPI publish:
+# PyPI = "https://pypi.org/project/robust-decision-tree/"
+
+[tool.setuptools]
+packages = ["robust_decision_tree"]
+
+[tool.setuptools.package-data]
+robust_decision_tree = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
