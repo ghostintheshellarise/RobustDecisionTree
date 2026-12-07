@@ -320,11 +320,12 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
     oct_complexity, oct_time_limit, oct_n_thresholds, oct_already_binary,
     oct_binarize, oct_soft_steepness, oct_soft_cutoff, oct_lp_use_soft,
     oct_train, oct_learning_rate, oct_max_iter, oct_learn_steepness,
-    oct_split_steepness :
+    oct_split_steepness, oct_hybrid_top_k :
         Passed through when ``backend='oct'``. ``oct_train='milp'`` (default)
         is the certifying LP→MILP path. ``oct_train='gradient'`` differentiates
         a sigmoid/tanh encoding and soft tree by gradient descent; ``predict``
-        still uses a hard 0.5 readout.
+        still uses a hard 0.5 readout. ``oct_train='hybrid'`` runs gradient
+        first, then LP→MILP on the learned cuts (optional top-k genes per branch).
     random_state : int or None
     """
 
@@ -364,6 +365,7 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         oct_max_iter: int = 200,
         oct_learn_steepness: bool = False,
         oct_split_steepness: Optional[float] = None,
+        oct_hybrid_top_k: Optional[int] = None,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -399,6 +401,7 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         self.oct_max_iter = oct_max_iter
         self.oct_learn_steepness = oct_learn_steepness
         self.oct_split_steepness = oct_split_steepness
+        self.oct_hybrid_top_k = oct_hybrid_top_k
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):
@@ -420,8 +423,8 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             raise ValueError("oct_soft_steepness must be >= 0")
         if not (0.0 < self.oct_soft_cutoff < 1.0):
             raise ValueError("oct_soft_cutoff must be in (0, 1)")
-        if self.oct_train not in ("milp", "gradient"):
-            raise ValueError("oct_train must be 'milp' or 'gradient'")
+        if self.oct_train not in ("milp", "gradient", "hybrid"):
+            raise ValueError("oct_train must be 'milp', 'gradient', or 'hybrid'")
         if self.oct_learning_rate <= 0:
             raise ValueError("oct_learning_rate must be > 0")
         if self.oct_max_iter < 1:
@@ -511,6 +514,40 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                 self.oct_gap_ = None
                 self.oct_lp_bound_is_certificate_ = False
                 self.oct_info_ = None
+                return self
+
+            if self.oct_train == "hybrid":
+                from ._oct import fit_hybrid_oct
+
+                tree, info, state = fit_hybrid_oct(
+                    X_enc,
+                    y_enc.astype(float),
+                    max_depth=self.max_depth if self.max_depth is not None else 2,
+                    binarize=self.oct_binarize,
+                    soft_steepness=self.oct_soft_steepness,
+                    split_steepness=self.oct_split_steepness,
+                    complexity=self.oct_complexity,
+                    learning_rate=self.oct_learning_rate,
+                    max_iter=self.oct_max_iter,
+                    learn_steepness=self.oct_learn_steepness,
+                    random_state=self.random_state,
+                    time_limit=self.oct_time_limit,
+                    hybrid_top_k=self.oct_hybrid_top_k,
+                    n_classes=self.n_classes_,
+                )
+                self.tree_ = tree
+                self.oct_info_ = info
+                self.oct_state_ = state
+                self.oct_train_ = "hybrid"
+                self.oct_lp_bound_ = info.lp_bound
+                self.oct_mip_objective_ = info.mip_objective
+                self.oct_gap_ = info.gap
+                self.oct_lp_bound_is_certificate_ = True
+                self.oct_certificate_scope_ = info.certificate_scope
+                self.oct_incumbent_objective_ = info.incumbent_objective
+                self.oct_loss_curve_ = state["gradient_loss_curve"]
+                self.oct_loss_ = state["gradient_loss"]
+                self.oct_binarize_mode_ = info.binarize_mode
                 return self
 
             from ._oct import fit_oct_classifier
@@ -634,6 +671,7 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         oct_max_iter: int = 200,
         oct_learn_steepness: bool = False,
         oct_split_steepness: Optional[float] = None,
+        oct_hybrid_top_k: Optional[int] = None,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -669,6 +707,7 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         self.oct_max_iter = oct_max_iter
         self.oct_learn_steepness = oct_learn_steepness
         self.oct_split_steepness = oct_split_steepness
+        self.oct_hybrid_top_k = oct_hybrid_top_k
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):

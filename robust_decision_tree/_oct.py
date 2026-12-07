@@ -56,6 +56,8 @@ class OCTSolveInfo:
     soft_steepness: Optional[float] = None
     lp_used_soft: bool = False
     lp_bound_is_certificate: bool = True
+    incumbent_objective: Optional[float] = None
+    certificate_scope: str = "formulation"
 
 
 def _quantile_thresholds(col: np.ndarray, n_thresholds: int) -> np.ndarray:
@@ -294,6 +296,7 @@ class _OCTModel:
         *,
         max_depth: int,
         complexity: float,
+        feature_allow: Optional[np.ndarray] = None,
     ):
         if max_depth < 1:
             raise ValueError("OCT max_depth must be >= 1")
@@ -304,6 +307,9 @@ class _OCTModel:
         self.n, self.p = self.X.shape
         self.D = int(max_depth)
         self.complexity = float(complexity)
+        self.feature_allow = (
+            None if feature_allow is None else np.asarray(feature_allow, dtype=bool)
+        )
         self.n_branch = (1 << self.D) - 1
         self.n_leaf = 1 << self.D
 
@@ -453,6 +459,11 @@ class _OCTModel:
     def bounds_arrays(self) -> Tuple[np.ndarray, np.ndarray]:
         lb = np.zeros(self.n_vars, dtype=float)
         ub = np.ones(self.n_vars, dtype=float)
+        if self.feature_allow is not None:
+            for t in range(self.n_branch):
+                for j in range(self.p):
+                    if not self.feature_allow[t, j]:
+                        ub[self._a_idx(j, t)] = 0.0
         return lb, ub
 
     def integrality(self) -> np.ndarray:
@@ -551,7 +562,14 @@ def _solve_lp(model: _OCTModel, linprog):
     return lp, np.asarray(lp.x, dtype=float), float(lp.fun)
 
 
-def _solve_mip(model: _OCTModel, milp, Bounds, LinearConstraint, time_limit):
+def _solve_mip(
+    model: _OCTModel,
+    milp,
+    Bounds,
+    LinearConstraint,
+    time_limit,
+    incumbent_objective: Optional[float] = None,
+):
     lb, ub = model.bounds_arrays()
     A_rows = []
     bl = []
@@ -564,6 +582,12 @@ def _solve_mip(model: _OCTModel, milp, Bounds, LinearConstraint, time_limit):
         A_rows.append(model.A_ub)
         bl.append(np.full(model.A_ub.shape[0], -np.inf))
         bu.append(model.b_ub)
+    # Incumbent cut: keep only trees at least as good as the gradient candidate.
+    # SciPy HiGHS has no primal warm-start vector; this is the restricted region.
+    if incumbent_objective is not None and np.isfinite(incumbent_objective):
+        A_rows.append(model.c.reshape(1, -1))
+        bl.append(np.array([-np.inf]))
+        bu.append(np.array([float(incumbent_objective) + 1e-7]))
     A = np.vstack(A_rows)
     b_l = np.concatenate(bl)
     b_u = np.concatenate(bu)
@@ -709,6 +733,166 @@ def fit_oct_classifier(
         "encode_info": enc_info,
         "X_soft_train": X_soft,
         "X_hard_train": X_hard,
+    }
+    return tree, info, state
+
+
+def _incumbent_objective(
+    X: np.ndarray,
+    y: np.ndarray,
+    centers: np.ndarray,
+    choices: np.ndarray,
+    leaf_logits: np.ndarray,
+    complexity: float,
+    n_branch: int,
+) -> float:
+    """Linear OCT objective of the hardened gradient tree on its own cuts."""
+    wrong = 0.0
+    n = X.shape[0]
+    for i in range(n):
+        node = 1
+        while node <= n_branch:
+            t = node - 1
+            j = int(choices[t])
+            val = X[i, j]
+            go_left = (not np.isfinite(val)) or float(val) <= float(centers[j])
+            node = 2 * node if go_left else 2 * node + 1
+        ell = node - n_branch - 1
+        pred = 1.0 if float(leaf_logits[ell]) >= 0.0 else 0.0
+        wrong += float(pred != float(y[i]))
+    return wrong / max(n, 1) + float(complexity) * n_branch
+
+
+def fit_hybrid_oct(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    max_depth: int = 2,
+    binarize: str = "sigmoid",
+    soft_steepness: float = 4.0,
+    split_steepness: Optional[float] = None,
+    complexity: float = 0.01,
+    learning_rate: float = 0.05,
+    max_iter: int = 200,
+    learn_steepness: bool = False,
+    random_state: Optional[int] = None,
+    time_limit: Optional[float] = 60.0,
+    hybrid_top_k: Optional[int] = None,
+    n_classes: int = 2,
+) -> Tuple[Any, OCTSolveInfo, Dict[str, Any]]:
+    """Gradient candidate, then LP→MILP on the region that candidate defines.
+
+    The gradient step learns a center per gene (the soft 0.5 point). Those cuts
+    become the only binary features in the MILP, so the LP bound certifies the
+    best tree **on that restricted encoding**. ``hybrid_top_k`` further limits
+    which genes each branch may test. An incumbent cut keeps the MILP from
+    returning a worse objective than the gradient tree (SciPy HiGHS has no
+    primal warm-start vector).
+    """
+    from ._soft_oct import _softmax, fit_soft_oct
+
+    if hybrid_top_k is not None and hybrid_top_k < 1:
+        raise ValueError("oct_hybrid_top_k must be >= 1 or None")
+
+    soft = fit_soft_oct(
+        X,
+        np.asarray(y, dtype=float),
+        max_depth=max_depth,
+        binarize=binarize,
+        soft_steepness=soft_steepness,
+        split_steepness=split_steepness,
+        complexity=complexity,
+        learning_rate=learning_rate,
+        max_iter=max_iter,
+        learn_steepness=learn_steepness,
+        random_state=random_state,
+        n_classes=n_classes,
+    )
+    X = np.asarray(X, dtype=float)
+    y_arr = np.asarray(y, dtype=float)
+    n, p = X.shape
+    centers = np.asarray(soft.centers, dtype=float)
+    # Bit 1 ⇔ x > center ⇔ right child of the hardened tree (x <= center goes left).
+    X_hard = np.zeros((n, p), dtype=float)
+    for j in range(p):
+        col = X[:, j]
+        mask = np.isfinite(col)
+        X_hard[mask, j] = (col[mask] > centers[j]).astype(float)
+    bin_meta = [(j, float(centers[j]), "soft_presence") for j in range(p)]
+
+    alpha = _softmax(soft.feature_logits)
+    n_branch = alpha.shape[0]
+    choices = np.argmax(alpha, axis=1).astype(int)
+    allow = np.ones((n_branch, p), dtype=bool)
+    scope = "learned_thresholds"
+    if hybrid_top_k is not None:
+        k = min(int(hybrid_top_k), p)
+        allow[:] = False
+        for t in range(n_branch):
+            top = np.argpartition(-alpha[t], k - 1)[:k]
+            allow[t, top] = True
+            allow[t, int(choices[t])] = True
+        scope = "learned_thresholds_top_k"
+
+    incumbent = _incumbent_objective(
+        X, y_arr, centers, choices, soft.leaf_logits, complexity, n_branch
+    )
+
+    Bounds, LinearConstraint, linprog, milp = _import_scipy_opt()
+    model = _OCTModel(
+        X_hard,
+        y_arr,
+        max_depth=max_depth,
+        complexity=complexity,
+        feature_allow=allow,
+    )
+    lp, _lp_x, lp_bound = _solve_lp(model, linprog)
+    mip_x, mip_obj, mip_status = _solve_mip(
+        model,
+        milp,
+        Bounds,
+        LinearConstraint,
+        time_limit,
+        incumbent_objective=incumbent,
+    )
+    gap = 0.0
+    if abs(mip_obj) > 1e-12:
+        gap = max(0.0, (mip_obj - lp_bound) / abs(mip_obj))
+    else:
+        gap = max(0.0, mip_obj - lp_bound)
+    tree = _extract_tree_from_solution(
+        model, np.rint(mip_x), bin_meta=bin_meta, n_classes=n_classes
+    )
+    info = OCTSolveInfo(
+        lp_bound=lp_bound,
+        mip_objective=mip_obj,
+        gap=float(gap),
+        lp_integer=False,
+        lp_status="optimal" if lp.success else str(lp.message),
+        mip_status=mip_status,
+        n_branch_nodes=model.n_branch,
+        n_leaves=model.n_leaf,
+        n_binarized_features=model.p,
+        complexity_penalty=complexity,
+        time_limit=time_limit,
+        binarize_mode=binarize,
+        soft_steepness=float(np.mean(soft.steepness)),
+        lp_used_soft=False,
+        lp_bound_is_certificate=True,
+        incumbent_objective=float(incumbent),
+        certificate_scope=scope,
+    )
+    state = {
+        "bin_meta": bin_meta,
+        "centers": centers,
+        "feature_allow": allow,
+        "gradient_loss_curve": soft.loss_curve,
+        "gradient_loss": soft.loss,
+        "incumbent_objective": float(incumbent),
+        "certificate_scope": scope,
+        "X_hard_train": X_hard,
+        "feature_logits": soft.feature_logits,
+        "leaf_logits": soft.leaf_logits,
     }
     return tree, info, state
 

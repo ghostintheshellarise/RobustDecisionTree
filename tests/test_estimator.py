@@ -472,6 +472,64 @@ def test_oct_gradient_tanh_finite():
     assert set(np.unique(pred)).issubset(set(clf.classes_))
 
 
+def test_oct_hybrid_certifies_or_improves_gradient_candidate():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(24, 2))
+    y = (X[:, 0] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="hybrid",
+        oct_binarize="sigmoid",
+        max_depth=1,
+        oct_soft_steepness=3.0,
+        oct_complexity=0.0,
+        oct_learning_rate=0.08,
+        oct_max_iter=30,
+        oct_time_limit=30,
+        random_state=0,
+    )
+    try:
+        clf.fit(X, y)
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    assert clf.oct_train_ == "hybrid"
+    assert clf.oct_lp_bound_ is not None
+    assert clf.oct_lp_bound_ <= clf.oct_mip_objective_ + 1e-5
+    # MILP is restricted to solutions no worse than the gradient incumbent
+    assert clf.oct_mip_objective_ <= clf.oct_incumbent_objective_ + 1e-4
+    assert clf.oct_lp_bound_is_certificate_ is True
+    assert clf.oct_certificate_scope_ == "learned_thresholds"
+    pred = clf.predict(X)
+    assert pred.shape == (len(y),)
+    assert np.isfinite(pred.astype(float)).all()
+    paths = clf.get_decision_paths(["GENE_A", "GENE_B"])
+    assert len(paths) == 2
+    assert any("GENE_" in p for p in paths)
+
+
+def test_oct_hybrid_top_k_restricts_scope():
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(16, 3))
+    y = (X[:, 1] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="hybrid",
+        oct_binarize="tanh",
+        max_depth=1,
+        oct_hybrid_top_k=1,
+        oct_max_iter=10,
+        oct_learning_rate=0.05,
+        oct_time_limit=20,
+        random_state=2,
+    )
+    try:
+        clf.fit(X, y)
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    assert clf.oct_certificate_scope_ == "learned_thresholds_top_k"
+    assert clf.oct_state_["feature_allow"].sum() == 1
+
+
 def test_oct_gradient_rejects_hard_binarize():
     X = np.array([[0.0, 1.0], [1.0, 0.0], [0.2, 0.8], [0.9, 0.1]])
     y = np.array([0, 1, 0, 1])

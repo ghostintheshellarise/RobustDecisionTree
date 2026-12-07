@@ -175,6 +175,9 @@ and soft-binarize flags (`oct_binarize`, `oct_soft_steepness`, `oct_soft_cutoff`
 `oct_train="milp"` (default) is the certifying LP→MILP path.
 `oct_train="gradient"` differentiates the soft encoding and tree with Adam;
 `predict` still hard-thresholds at 0.5 and does not carry an LP certificate.
+`oct_train="hybrid"` uses that gradient candidate as a restricted region
+(learned 0.5 cuts, optional `oct_hybrid_top_k`) and then runs LP→MILP to
+certify or improve it (`oct_lp_bound_`).
 
 ## Tests / example
 
