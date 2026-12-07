@@ -79,8 +79,8 @@ class _RobustTreeBase(BaseEstimator):
             raise ValueError("cyclic_mode must be 'strict' or 'soft'")
         if self.min_child_fraction < 0.0 or self.min_child_fraction >= 0.5:
             raise ValueError("min_child_fraction must be in [0, 0.5)")
-        if self.backend not in ("greedy", "gosdt"):
-            raise ValueError("backend must be 'greedy' or 'gosdt'")
+        if self.backend not in ("greedy", "gosdt", "oct"):
+            raise ValueError("backend must be 'greedy', 'gosdt', or 'oct'")
         if self.max_categories_exhaustive < 2:
             raise ValueError("max_categories_exhaustive must be >= 2")
 
@@ -247,6 +247,22 @@ class _RobustTreeBase(BaseEstimator):
         check_is_fitted(self, "tree_")
         return self._n_leaves(self.tree_)
 
+    def get_decision_paths(self, feature_names=None) -> list:
+        """Return root→leaf conjunction strings (useful for mutation-path analysis).
+
+        Available for ``greedy`` and ``oct`` backends that materialize ``tree_``.
+        """
+        check_is_fitted(self, ["backend_"])
+        if self.backend_ == "gosdt":
+            raise ValueError("get_decision_paths is not available for backend='gosdt'")
+        check_is_fitted(self, "tree_")
+        names = feature_names
+        if names is None and hasattr(self, "feature_names_in_"):
+            names = list(self.feature_names_in_)
+        from ._oct import decision_paths_from_tree
+
+        return decision_paths_from_tree(self.tree_, names)
+
     def _depth(self, node: _Node) -> int:
         if node.is_leaf:
             return node.depth
@@ -277,10 +293,13 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
 
     Parameters
     ----------
-    backend : {'greedy', 'gosdt'}, default='greedy'
+    backend : {'greedy', 'gosdt', 'oct'}, default='greedy'
         ``greedy`` — PDF MinimaxSplit / cyclic / Hoeffding tree.
         ``gosdt`` — optional global optimal sparse tree via the ``gosdt`` package
         (classification only; install ``robust-decision-tree[gosdt]``).
+        ``oct`` — global Optimal Classification Tree via LP relaxation then MILP
+        (binary classification; uses SciPy HiGHS; install
+        ``robust-decision-tree[oct]`` if SciPy is not already present).
     criterion : {'minimax_gini', 'minimax_entropy', 'gini', 'entropy'}, default='minimax_gini'
     categorical_features : None, 'all', or sequence of indices/names, default=None
         Columns treated as categorical (subset splits). ``None`` auto-detects
@@ -290,13 +309,16 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
     max_depth, min_samples_split, min_samples_leaf, min_child_fraction,
     min_impurity_decrease, cyclic_features, cyclic_mode, use_hoeffding,
     hoeffding_delta, hoeffding_range :
-        Standard / PDF greedy controls.
+        Standard / PDF greedy controls. For ``oct``, ``max_depth`` caps the
+        complete tree (default depth 2 if None).
     adversarial_epsilon : float, default=0.0
         Cheap optional margin on numeric thresholds (off by default). Full
         GROOT-style neighborhood training is deferred (too heavy for large data).
     gosdt_regularization, gosdt_time_limit, gosdt_n_estimators, gosdt_allow_small_reg,
     gosdt_verbose :
         Passed through when ``backend='gosdt'``.
+    oct_complexity, oct_time_limit, oct_n_thresholds, oct_already_binary :
+        Passed through when ``backend='oct'``.
     random_state : int or None
     """
 
@@ -323,6 +345,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         gosdt_n_estimators: int = 40,
         gosdt_allow_small_reg: bool = False,
         gosdt_verbose: bool = False,
+        oct_complexity: float = 0.01,
+        oct_time_limit: Optional[float] = 60.0,
+        oct_n_thresholds: int = 3,
+        oct_already_binary: bool = False,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -345,6 +371,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         self.gosdt_n_estimators = gosdt_n_estimators
         self.gosdt_allow_small_reg = gosdt_allow_small_reg
         self.gosdt_verbose = gosdt_verbose
+        self.oct_complexity = oct_complexity
+        self.oct_time_limit = oct_time_limit
+        self.oct_n_thresholds = oct_n_thresholds
+        self.oct_already_binary = oct_already_binary
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):
@@ -358,6 +388,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             raise ValueError(f"Unsupported criterion: {self.criterion}")
         if self.adversarial_epsilon < 0:
             raise ValueError("adversarial_epsilon must be >= 0")
+        if self.oct_complexity < 0:
+            raise ValueError("oct_complexity must be >= 0")
+        if self.oct_n_thresholds < 1:
+            raise ValueError("oct_n_thresholds must be >= 1")
 
         y = np.asarray(y)
         self.classes_, y_enc = np.unique(y, return_inverse=True)
@@ -398,6 +432,33 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             self.gosdt_state_ = gosdt_state
             self.gosdt_clf_ = gosdt_clf
             self.tree_ = None
+            return self
+
+        if self.backend == "oct":
+            if sample_weight is not None:
+                raise ValueError(
+                    "backend='oct' does not support sample_weight "
+                    "(use backend='greedy' for AdaBoost / weighted fits)"
+                )
+            from ._oct import fit_oct_classifier
+
+            tree, info, state = fit_oct_classifier(
+                X_enc,
+                y_enc,
+                feature_kinds=self.feature_state_.feature_kinds_,
+                max_depth=self.max_depth if self.max_depth is not None else 2,
+                complexity=self.oct_complexity,
+                time_limit=self.oct_time_limit,
+                n_thresholds=self.oct_n_thresholds,
+                already_binary=self.oct_already_binary,
+                n_classes=self.n_classes_,
+            )
+            self.tree_ = tree
+            self.oct_info_ = info
+            self.oct_state_ = state
+            self.oct_lp_bound_ = info.lp_bound
+            self.oct_mip_objective_ = info.mip_objective
+            self.oct_gap_ = info.gap
             return self
 
         self.tree_ = self._grow(X_enc, y_enc, depth=0, sample_weight=sample_weight)
@@ -480,6 +541,10 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         gosdt_n_estimators: int = 40,
         gosdt_allow_small_reg: bool = False,
         gosdt_verbose: bool = False,
+        oct_complexity: float = 0.01,
+        oct_time_limit: Optional[float] = 60.0,
+        oct_n_thresholds: int = 3,
+        oct_already_binary: bool = False,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -502,6 +567,10 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         self.gosdt_n_estimators = gosdt_n_estimators
         self.gosdt_allow_small_reg = gosdt_allow_small_reg
         self.gosdt_verbose = gosdt_verbose
+        self.oct_complexity = oct_complexity
+        self.oct_time_limit = oct_time_limit
+        self.oct_n_thresholds = oct_n_thresholds
+        self.oct_already_binary = oct_already_binary
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):
@@ -509,7 +578,7 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         if self.backend != "greedy":
             raise ValueError(
                 "RobustDecisionTreeRegressor only supports backend='greedy' "
-                "(GOSDT is classification-only)"
+                "(GOSDT/OCT are classification-only)"
             )
         if self.criterion not in ("minimax_variance", "squared_error"):
             raise ValueError(f"Unsupported criterion: {self.criterion}")

@@ -1,4 +1,4 @@
-"""Runnable example: greedy fit/predict, categoricals/missings, GOSDT, ensembles."""
+"""Runnable example: greedy fit/predict, categoricals/missings, GOSDT/OCT, ensembles."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from sklearn.metrics import accuracy_score, r2_score
 
 from robust_decision_tree import (
     GOSDTNotAvailableError,
+    OCTNotAvailableError,
     RobustDecisionTreeClassifier,
     RobustDecisionTreeRegressor,
 )
@@ -67,6 +68,31 @@ def main() -> None:
         print("GOSDT skipped:", exc)
     except Exception as exc:  # pragma: no cover
         print("GOSDT runtime issue:", exc)
+
+    # OCT optional: LP bound then MILP tree (small subset for speed)
+    try:
+        oclf = RobustDecisionTreeClassifier(
+            backend="oct",
+            max_depth=2,
+            oct_complexity=0.01,
+            oct_n_thresholds=2,
+            oct_time_limit=30,
+            random_state=0,
+        )
+        oclf.fit(X_train[:60], y_train[:60])
+        print(
+            "OCT accuracy (subset):",
+            round(oclf.score(X_test, y_test), 4),
+            "LP",
+            round(oclf.oct_lp_bound_, 4),
+            "MIP",
+            round(oclf.oct_mip_objective_, 4),
+        )
+        print("OCT paths:", oclf.get_decision_paths()[:2])
+    except OCTNotAvailableError as exc:
+        print("OCT skipped:", exc)
+    except Exception as exc:  # pragma: no cover
+        print("OCT runtime issue:", exc)
 
     bag = BaggingClassifier(
         estimator=RobustDecisionTreeClassifier(max_depth=4, min_samples_leaf=5),

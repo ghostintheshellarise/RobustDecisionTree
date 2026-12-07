@@ -11,6 +11,7 @@ from sklearn.model_selection import cross_val_score
 
 from robust_decision_tree import (
     GOSDTNotAvailableError,
+    OCTNotAvailableError,
     RobustDecisionTreeClassifier,
     RobustDecisionTreeRegressor,
 )
@@ -264,3 +265,91 @@ def test_regressor_rejects_gosdt():
     reg = RobustDecisionTreeRegressor(backend="gosdt")
     with pytest.raises(ValueError, match="greedy"):
         reg.fit(X, y)
+
+
+def test_regressor_rejects_oct():
+    X, y = make_regression(n_samples=30, n_features=3, random_state=0)
+    reg = RobustDecisionTreeRegressor(backend="oct")
+    with pytest.raises(ValueError, match="greedy"):
+        reg.fit(X, y)
+
+
+def test_oct_backend_binary_fit_predict():
+    # Tiny XOR-like binary mutation panel
+    X = np.array(
+        [
+            [0, 0],
+            [0, 1],
+            [1, 0],
+            [1, 1],
+            [0, 0],
+            [1, 1],
+            [0, 1],
+            [1, 0],
+        ],
+        dtype=float,
+    )
+    y = np.array([0, 1, 1, 0, 0, 0, 1, 1])
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        max_depth=2,
+        oct_complexity=0.0,
+        oct_already_binary=True,
+        oct_time_limit=30,
+        random_state=0,
+    )
+    try:
+        clf.fit(X, y)
+    except OCTNotAvailableError:
+        pytest.skip("scipy milp/linprog not available")
+    pred = clf.predict(X)
+    proba = clf.predict_proba(X)
+    assert pred.shape == (X.shape[0],)
+    assert proba.shape == (X.shape[0], 2)
+    assert np.allclose(proba.sum(axis=1), 1.0)
+    assert hasattr(clf, "oct_lp_bound_")
+    assert hasattr(clf, "oct_mip_objective_")
+    # LP bound is a valid lower bound on the MIP objective
+    assert clf.oct_lp_bound_ <= clf.oct_mip_objective_ + 1e-5
+    paths = clf.get_decision_paths(feature_names=["GENE_A", "GENE_B"])
+    assert len(paths) == 4
+    assert any("GENE_A" in p or "GENE_B" in p for p in paths)
+
+
+def test_oct_rejects_sample_weight():
+    X = np.array([[0.0], [1.0], [0.0], [1.0]])
+    y = np.array([0, 1, 0, 1])
+    clf = RobustDecisionTreeClassifier(
+        backend="oct", max_depth=1, oct_already_binary=True, oct_time_limit=10
+    )
+    try:
+        from robust_decision_tree._oct import _import_scipy_opt
+
+        _import_scipy_opt()
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    with pytest.raises(ValueError, match="sample_weight"):
+        clf.fit(X, y, sample_weight=np.ones(len(y)))
+
+
+def test_oct_rejects_multiclass():
+    X, y = make_classification(
+        n_samples=30,
+        n_features=3,
+        n_informative=3,
+        n_redundant=0,
+        n_classes=3,
+        n_clusters_per_class=1,
+        random_state=0,
+    )
+    clf = RobustDecisionTreeClassifier(
+        backend="oct", max_depth=1, oct_n_thresholds=2, oct_time_limit=10
+    )
+    try:
+        from robust_decision_tree._oct import _import_scipy_opt
+
+        _import_scipy_opt()
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    with pytest.raises(ValueError, match="binary"):
+        clf.fit(X, y)

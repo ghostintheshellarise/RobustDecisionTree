@@ -7,12 +7,13 @@ alternatives to fragile greedy CART:
 - **Cyclic coordinate schedules** — balanced feature usage during growth
 - **Hoeffding cautious splitting** — optional (`use_hoeffding=True`)
 - **GOSDT backend** — optional global optimal sparse trees (`backend="gosdt"`)
+- **OCT LP→MILP backend** — global Optimal Classification Tree: LP bound then MILP (`backend="oct"`)
 - **Categorical features & missing values** — subset splits + learned missing direction
 - Cheap optional `adversarial_epsilon` margin (default `0`); full GROOT deferred
 
 ## Install
 
-From this package directory (`docs/robust-decision-tree/`):
+From this package directory:
 
 ```bash
 # core (greedy backend) — editable, notebook-friendly
@@ -20,6 +21,9 @@ pip install -e .
 
 # with GOSDT optional dependency
 pip install -e ".[gosdt]"
+
+# with OCT LP→MILP (SciPy HiGHS; often already present via sklearn)
+pip install -e ".[oct]"
 
 # from a built wheel
 python -m build
@@ -38,6 +42,7 @@ Extras:
 | Extra | Adds |
 | --- | --- |
 | `gosdt` | `gosdt>=1.0`, `pandas` |
+| `oct` | `scipy>=1.9` (LP/MILP via HiGHS) |
 | `dev` | `pytest`, `build`, `twine`, `pandas` |
 
 ### Project URLs
@@ -125,6 +130,13 @@ gosdt_clf = RobustDecisionTreeClassifier(
 )
 gosdt_clf.fit(X, y)
 
+# Optional OCT: LP relaxation bound, then MILP optimal tree (requires [oct]/scipy)
+oct_clf = RobustDecisionTreeClassifier(
+    backend="oct", max_depth=2, oct_complexity=0.01, oct_n_thresholds=2, oct_time_limit=30
+)
+oct_clf.fit(X[:80], y[:80])
+print("OCT LP bound", oct_clf.oct_lp_bound_, "MIP", oct_clf.oct_mip_objective_)
+
 bag = BaggingClassifier(
     estimator=RobustDecisionTreeClassifier(max_depth=4),
     n_estimators=10,
@@ -145,20 +157,24 @@ clf.fit([["a", 1.0], ["b", np.nan], ["a", 0.5]], [0, 1, 0])
 
 | Class | Backends | Methods |
 | --- | --- | --- |
-| `RobustDecisionTreeClassifier` | `greedy`, `gosdt` | `fit`, `predict`, `predict_proba` |
+| `RobustDecisionTreeClassifier` | `greedy`, `gosdt`, `oct` | `fit`, `predict`, `predict_proba`, `get_decision_paths` |
 | `RobustDecisionTreeRegressor` | `greedy` only | `fit`, `predict` |
 
-Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT does
-**not** support `sample_weight`.
+Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT and
+OCT do **not** support `sample_weight`. OCT is binary classification only in
+v0.3; after fit it exposes `oct_lp_bound_`, `oct_mip_objective_`, `oct_gap_`.
 
 ## Tests / example
 
 ```bash
-pip install -e ".[dev,gosdt]"
+pip install -e ".[dev,gosdt,oct]"
 pytest -q
 python examples/basic_usage.py
 ```
 
 ## Design
 
-See [`../design-robust-decision-tree.md`](../design-robust-decision-tree.md).
+- Stabilized single-tree mechanisms: MinimaxSplit, cyclic features, Hoeffding, GOSDT, OCT.
+- OCT (`backend="oct"`): solve the LP relaxation for a dual bound, then the MILP for an
+  optimal integer tree (SciPy HiGHS). See package docs / Project note
+  `lp-mip-global-objective.md` for API, cancer mutation-path mapping, and solver deps.
