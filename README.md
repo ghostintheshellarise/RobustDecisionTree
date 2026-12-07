@@ -178,6 +178,8 @@ and soft-binarize flags (`oct_binarize`, `oct_soft_steepness`, `oct_soft_cutoff`
 `oct_train="hybrid"` uses that gradient candidate as a restricted region
 (learned 0.5 cuts, optional `oct_hybrid_top_k`) and then runs LP→MILP to
 certify or improve it (`oct_lp_bound_`).
+Path review uses **lift** (support / confidence vs baseline) on complete trees;
+soft pruning is deferred — see `get_decision_paths` / `get_branch_lifts`.
 
 ## Tests / example
 

@@ -472,6 +472,68 @@ def test_oct_gradient_tanh_finite():
     assert set(np.unique(pred)).issubset(set(clf.classes_))
 
 
+def test_path_lift_formula_and_export():
+    # Perfect separator: class 1 only when f0 high → lift_pos should be > 1
+    X = np.array(
+        [
+            [0.0, 0.0],
+            [0.1, 1.0],
+            [0.2, 0.0],
+            [0.3, 1.0],
+            [5.0, 0.0],
+            [5.1, 1.0],
+            [5.2, 0.0],
+            [5.3, 1.0],
+        ]
+    )
+    y = np.array([0, 0, 0, 0, 1, 1, 1, 1])
+    clf = RobustDecisionTreeClassifier(
+        max_depth=1,
+        min_samples_leaf=1,
+        cyclic_features=False,
+        use_hoeffding=False,
+        random_state=0,
+    )
+    clf.fit(X, y)
+    assert abs(clf.baseline_rate_ - 0.5) < 1e-9
+    paths = clf.get_decision_paths(feature_names=["GENE_A", "GENE_B"])
+    assert len(paths) == 2
+    assert all("lift_pos=" in p for p in paths)
+    assert all("support=" in p for p in paths)
+    # High-GENE_A leaf should enrich for class 1
+    pos_paths = [p for p in clf.path_metrics_ if p.prediction == 1]
+    assert pos_paths
+    assert pos_paths[0].lift_pos >= 1.5
+    assert pos_paths[0].confidence_pos >= 0.9
+    branches = clf.get_branch_lifts(feature_names=["GENE_A", "GENE_B"])
+    assert len(branches) == 1
+    assert branches[0]["gene"] == "GENE_A"
+    assert "local_lift_pos" in branches[0]["left"]
+    # Node attributes annotated
+    assert clf.tree_.support is not None
+    assert clf.tree_.lift_pos is not None
+
+
+def test_oct_path_lift_after_soft_fit():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(30, 2))
+    y = (X[:, 0] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="gradient",
+        oct_binarize="sigmoid",
+        max_depth=1,
+        oct_max_iter=25,
+        oct_learning_rate=0.08,
+        random_state=0,
+    )
+    clf.fit(X, y)
+    paths = clf.get_decision_paths(["G0", "G1"])
+    assert len(paths) == 2
+    assert all("lift_pos=" in p for p in paths)
+    assert abs(sum(pm.support for pm in clf.path_metrics_) - 1.0) < 1e-9
+
+
 def test_oct_hybrid_certifies_or_improves_gradient_candidate():
     rng = np.random.default_rng(0)
     X = rng.normal(size=(24, 2))

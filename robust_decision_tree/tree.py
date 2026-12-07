@@ -28,6 +28,12 @@ class _Node:
     left: Optional["_Node"] = None
     right: Optional["_Node"] = None
     depth: int = 0
+    # Lift annotation (classifier; filled after fit — not used to prune)
+    support: Optional[float] = None
+    confidence: Optional[float] = None
+    lift: Optional[float] = None
+    confidence_pos: Optional[float] = None
+    lift_pos: Optional[float] = None
 
 
 def _majority_counts(
@@ -248,9 +254,11 @@ class _RobustTreeBase(BaseEstimator):
         return self._n_leaves(self.tree_)
 
     def get_decision_paths(self, feature_names=None) -> list:
-        """Return root→leaf conjunction strings (useful for mutation-path analysis).
+        """Return root→leaf conjunction strings with support / confidence / lift.
 
         Available for ``greedy`` and ``oct`` backends that materialize ``tree_``.
+        Lift is enrichment vs the training baseline (see ``_lift`` docs); trees
+        are not pruned for short paths.
         """
         check_is_fitted(self, ["backend_"])
         if self.backend_ == "gosdt":
@@ -259,9 +267,73 @@ class _RobustTreeBase(BaseEstimator):
         names = feature_names
         if names is None and hasattr(self, "feature_names_in_"):
             names = list(self.feature_names_in_)
+        if getattr(self, "path_metrics_", None) is not None:
+            from ._lift import format_decision_paths
+
+            return format_decision_paths(self.path_metrics_, names)
         from ._oct import decision_paths_from_tree
 
         return decision_paths_from_tree(self.tree_, names)
+
+    def get_branch_lifts(self, feature_names=None) -> list:
+        """Per-split lift summary for mutation-path review (classifier only)."""
+        check_is_fitted(self, ["backend_"])
+        if self.backend_ == "gosdt":
+            raise ValueError("get_branch_lifts is not available for backend='gosdt'")
+        check_is_fitted(self, "branch_metrics_")
+        names = feature_names
+        if names is None and hasattr(self, "feature_names_in_"):
+            names = list(self.feature_names_in_)
+        rows = []
+        for b in self.branch_metrics_:
+            if names is not None and 0 <= b.feature < len(names):
+                gene = str(names[b.feature])
+            else:
+                gene = f"f{b.feature}"
+            rows.append(
+                {
+                    "feature": b.feature,
+                    "gene": gene,
+                    "threshold": b.threshold,
+                    "depth": b.depth,
+                    "n": b.n_samples,
+                    "support": b.support,
+                    "confidence_pos": b.confidence_pos,
+                    "lift_pos": b.lift_pos,
+                    "left": {
+                        "n": b.left_n,
+                        "support": b.left_support,
+                        "confidence_pos": b.left_confidence_pos,
+                        "lift_pos": b.left_lift_pos,
+                        "local_lift_pos": b.left_local_lift_pos,
+                    },
+                    "right": {
+                        "n": b.right_n,
+                        "support": b.right_support,
+                        "confidence_pos": b.right_confidence_pos,
+                        "lift_pos": b.right_lift_pos,
+                        "local_lift_pos": b.right_local_lift_pos,
+                    },
+                }
+            )
+        return rows
+
+    def _annotate_lift(self, X_enc: np.ndarray, y_enc: np.ndarray) -> None:
+        """Attach empirical support / confidence / lift after a tree is built."""
+        from ._lift import annotate_tree_lift
+
+        positive = 1 if self.n_classes_ > 1 else 0
+        summary, paths, branches = annotate_tree_lift(
+            self.tree_,
+            X_enc,
+            y_enc,
+            n_classes=self.n_classes_,
+            positive_class=positive,
+        )
+        self.lift_summary_ = summary
+        self.baseline_rate_ = float(summary["baseline_pos"])
+        self.path_metrics_ = paths
+        self.branch_metrics_ = branches
 
     def _depth(self, node: _Node) -> int:
         if node.is_leaf:
@@ -514,6 +586,7 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                 self.oct_gap_ = None
                 self.oct_lp_bound_is_certificate_ = False
                 self.oct_info_ = None
+                self._annotate_lift(X_enc, y_enc)
                 return self
 
             if self.oct_train == "hybrid":
@@ -548,6 +621,7 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                 self.oct_loss_curve_ = state["gradient_loss_curve"]
                 self.oct_loss_ = state["gradient_loss"]
                 self.oct_binarize_mode_ = info.binarize_mode
+                self._annotate_lift(X_enc, y_enc)
                 return self
 
             from ._oct import fit_oct_classifier
@@ -576,9 +650,11 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             self.oct_binarize_mode_ = info.binarize_mode
             self.oct_lp_bound_is_certificate_ = info.lp_bound_is_certificate
             self.oct_train_ = "milp"
+            self._annotate_lift(X_enc, y_enc)
             return self
 
         self.tree_ = self._grow(X_enc, y_enc, depth=0, sample_weight=sample_weight)
+        self._annotate_lift(X_enc, y_enc)
         return self
 
     def predict(self, X):
