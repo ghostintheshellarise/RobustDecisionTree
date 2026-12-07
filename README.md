@@ -131,8 +131,16 @@ gosdt_clf = RobustDecisionTreeClassifier(
 gosdt_clf.fit(X, y)
 
 # Optional OCT: LP relaxation bound, then MILP optimal tree (requires [oct]/scipy)
+# Soft sigmoid encode continuous scores; MIP/paths use hard 0.5 readout
 oct_clf = RobustDecisionTreeClassifier(
-    backend="oct", max_depth=2, oct_complexity=0.01, oct_n_thresholds=2, oct_time_limit=30
+    backend="oct",
+    max_depth=2,
+    oct_binarize="sigmoid",
+    oct_soft_steepness=10.0,
+    oct_soft_cutoff=0.5,
+    oct_n_thresholds=1,
+    oct_complexity=0.01,
+    oct_time_limit=30,
 )
 oct_clf.fit(X[:80], y[:80])
 print("OCT LP bound", oct_clf.oct_lp_bound_, "MIP", oct_clf.oct_mip_objective_)
@@ -162,7 +170,9 @@ clf.fit([["a", 1.0], ["b", np.nan], ["a", 0.5]], [0, 1, 0])
 
 Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT and
 OCT do **not** support `sample_weight`. OCT is binary classification only in
-v0.3; after fit it exposes `oct_lp_bound_`, `oct_mip_objective_`, `oct_gap_`.
+v0.3; after fit it exposes `oct_lp_bound_`, `oct_mip_objective_`, `oct_gap_`,
+and soft-binarize flags (`oct_binarize`, `oct_soft_steepness`, `oct_soft_cutoff`).
+MIP mutation paths always use the hard 0.5 readout.
 
 ## Tests / example
 

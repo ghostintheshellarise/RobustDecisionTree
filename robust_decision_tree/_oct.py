@@ -52,6 +52,10 @@ class OCTSolveInfo:
     n_binarized_features: int
     complexity_penalty: float
     time_limit: Optional[float]
+    binarize_mode: str = "hard"
+    soft_steepness: Optional[float] = None
+    lp_used_soft: bool = False
+    lp_bound_is_certificate: bool = True
 
 
 def _quantile_thresholds(col: np.ndarray, n_thresholds: int) -> np.ndarray:
@@ -74,6 +78,179 @@ def _quantile_thresholds(col: np.ndarray, n_thresholds: int) -> np.ndarray:
     return np.unique(np.asarray(out, dtype=float))
 
 
+def soft_activation(z: np.ndarray, kind: str) -> np.ndarray:
+    """Map unbounded ``z`` into (0, 1) with a C∞ squash.
+
+    Parameters
+    ----------
+    z : array
+        Pre-activation, typically ``steepness * (x - center)`` or
+        ``steepness * (threshold - x)``.
+    kind : {'sigmoid', 'tanh'}
+        ``sigmoid`` → ``1/(1+e^{-z})``;
+        ``tanh`` → ``0.5*(tanh(z)+1)`` (same range, slightly different tails).
+    """
+    z = np.asarray(z, dtype=float)
+    if kind == "sigmoid":
+        zc = np.clip(z, -60.0, 60.0)
+        return 1.0 / (1.0 + np.exp(-zc))
+    if kind == "tanh":
+        return 0.5 * (np.tanh(z) + 1.0)
+    raise ValueError("soft activation kind must be 'sigmoid' or 'tanh'")
+
+
+def hard_readout(soft: np.ndarray, cutoff: float = 0.5) -> np.ndarray:
+    """Discrete gene-presence / bit readout: ``1{soft >= cutoff}``."""
+    out = np.zeros_like(soft, dtype=float)
+    mask = np.isfinite(soft)
+    out[mask] = (soft[mask] >= float(cutoff)).astype(float)
+    return out
+
+
+def resolve_binarize_mode(binarize: str, already_binary: bool) -> str:
+    """Normalize API aliases into a canonical mode string."""
+    mode = str(binarize).lower().strip()
+    aliases = {
+        "hard": "hard",
+        "threshold": "hard",
+        "hard_threshold": "hard",
+        "sigmoid": "sigmoid",
+        "tanh": "tanh",
+        "already_binary": "already_binary",
+        "binary": "already_binary",
+    }
+    if mode not in aliases:
+        raise ValueError(
+            "oct_binarize must be one of 'hard', 'sigmoid', 'tanh', "
+            f"'already_binary' (got {binarize!r})"
+        )
+    mode = aliases[mode]
+    if already_binary:
+        return "already_binary"
+    return mode
+
+
+def encode_oct_features(
+    X: np.ndarray,
+    *,
+    feature_kinds: Optional[np.ndarray],
+    n_thresholds: int,
+    binarize: str = "hard",
+    already_binary: bool = False,
+    soft_steepness: float = 10.0,
+    soft_cutoff: float = 0.5,
+) -> Tuple[np.ndarray, np.ndarray, List[Tuple[int, Optional[float], str]], Dict[str, Any]]:
+    """Soft/hard feature encoding stage feeding the OCT LP/MILP.
+
+    Returns
+    -------
+    X_soft : float array in [0, 1] (continuously differentiable surrogate scores)
+    X_hard : float array in {0, 1} (``X_soft >= soft_cutoff`` discrete readout)
+    meta : list of (source_feature_index, threshold_or_center, kind)
+    info : encoding diagnostics
+
+    Soft vs hard
+    ------------
+    - **Soft** (``sigmoid`` / ``tanh``): C∞ map of continuous or fractional scores
+      toward binary gene presence. Used as a differentiable surrogate; optionally
+      fed to the LP relaxation when ``lp_use_soft=True``.
+    - **Hard**: ``1{soft >= soft_cutoff}`` (default 0.5). Feeds the MIP integer
+      tree and mutation-path reporting so paths read as crisp gene presence.
+    - **already_binary** / auto-detected 0/1 panels: skip the squash; soft=hard.
+    - **hard** mode: classic quantile ``I(x <= τ)`` indicators (soft equals hard).
+    """
+    mode = resolve_binarize_mode(binarize, already_binary)
+    if soft_steepness < 0:
+        raise ValueError("oct_soft_steepness must be >= 0")
+    if not (0.0 < soft_cutoff < 1.0):
+        raise ValueError("oct_soft_cutoff must be in (0, 1)")
+
+    X = np.asarray(X, dtype=float)
+    n, p = X.shape
+    if feature_kinds is None:
+        feature_kinds = np.array(["numeric"] * p)
+
+    soft_cols: List[np.ndarray] = []
+    meta: List[Tuple[int, Optional[float], str]] = []
+    beta = float(soft_steepness)
+
+    for j in range(p):
+        col = X[:, j]
+        kind = str(feature_kinds[j])
+        finite = col[np.isfinite(col)]
+        is_binary_col = finite.size > 0 and np.all(
+            np.isin(np.unique(finite), [0.0, 1.0])
+        )
+
+        if mode == "already_binary" or is_binary_col:
+            # Crisp 0/1 mutation panels: soft == hard; no squash needed.
+            s = np.zeros(n, dtype=float)
+            mask = np.isfinite(col)
+            s[mask] = (col[mask] >= 0.5).astype(float)
+            soft_cols.append(s)
+            meta.append((j, 0.5, "binary"))
+            continue
+
+        if kind == "categorical":
+            s = np.zeros(n, dtype=float)
+            mask = np.isfinite(col)
+            s[mask] = (col[mask] != 0).astype(float)
+            soft_cols.append(s)
+            meta.append((j, None, "categorical_code"))
+            continue
+
+        if mode in ("sigmoid", "tanh"):
+            # One soft "presence" channel per feature, centered at the median
+            # (continuous mutation / expression / VAF scores → near-binary).
+            # Optionally also emit soft ≤τ indicators when n_thresholds > 1.
+            center = float(np.median(finite)) if finite.size else 0.0
+            s = np.zeros(n, dtype=float)
+            mask = np.isfinite(col)
+            s[mask] = soft_activation(beta * (col[mask] - center), mode)
+            soft_cols.append(s)
+            meta.append((j, center, "soft_presence"))
+            if n_thresholds > 1:
+                thr = _quantile_thresholds(col, n_thresholds)
+                for t in thr:
+                    st = np.zeros(n, dtype=float)
+                    # Approximates I(x <= τ): high when x is below τ
+                    st[mask] = soft_activation(beta * (float(t) - col[mask]), mode)
+                    soft_cols.append(st)
+                    meta.append((j, float(t), "soft_threshold"))
+            continue
+
+        # mode == "hard": classic hard quantile indicators
+        thr = _quantile_thresholds(col, n_thresholds)
+        if thr.size == 0:
+            soft_cols.append(np.zeros(n, dtype=float))
+            meta.append((j, None, "threshold"))
+            continue
+        for t in thr:
+            b = np.zeros(n, dtype=float)
+            mask = np.isfinite(col)
+            b[mask] = (col[mask] <= float(t)).astype(float)
+            soft_cols.append(b)
+            meta.append((j, float(t), "threshold"))
+
+    if not soft_cols:
+        raise ValueError("OCT binarization produced zero features")
+
+    X_soft = np.column_stack(soft_cols)
+    X_hard = hard_readout(X_soft, cutoff=soft_cutoff)
+    # Hard modes / already-binary: soft already in {0,1}
+    if mode in ("hard", "already_binary"):
+        X_hard = X_soft.copy()
+        X_hard[~np.isfinite(X_hard)] = 0.0
+
+    info = {
+        "mode": mode,
+        "soft_steepness": beta if mode in ("sigmoid", "tanh") else None,
+        "soft_cutoff": soft_cutoff,
+        "n_soft_features": X_soft.shape[1],
+    }
+    return X_soft, X_hard, meta, info
+
+
 def binarize_features(
     X: np.ndarray,
     *,
@@ -81,60 +258,15 @@ def binarize_features(
     n_thresholds: int,
     already_binary: bool,
 ) -> Tuple[np.ndarray, List[Tuple[int, Optional[float], str]]]:
-    """Expand numeric columns into threshold indicators; keep binary/categorical codes.
-
-    Returns
-    -------
-    X_bin : (n_samples, n_bin_features) float array in {0,1} (NaN → 0)
-    meta : list of (source_feature_index, threshold_or_None, kind)
-        kind is 'threshold' | 'binary' | 'categorical_code'
-    """
-    X = np.asarray(X, dtype=float)
-    n, p = X.shape
-    if feature_kinds is None:
-        feature_kinds = np.array(["numeric"] * p)
-
-    cols: List[np.ndarray] = []
-    meta: List[Tuple[int, Optional[float], str]] = []
-
-    for j in range(p):
-        col = X[:, j]
-        kind = str(feature_kinds[j])
-        finite = col[np.isfinite(col)]
-        if already_binary or (
-            finite.size > 0 and np.all(np.isin(np.unique(finite), [0.0, 1.0]))
-        ):
-            b = np.zeros(n, dtype=float)
-            mask = np.isfinite(col)
-            b[mask] = (col[mask] > 0.5).astype(float)
-            cols.append(b)
-            meta.append((j, None, "binary"))
-            continue
-        if kind == "categorical":
-            # Treat encoded category id > 0 as positive bit (one-vs-rest light)
-            # Full multi-category OCT is deferred; codes still give a usable slice.
-            b = np.zeros(n, dtype=float)
-            mask = np.isfinite(col)
-            b[mask] = (col[mask] != 0).astype(float)
-            cols.append(b)
-            meta.append((j, None, "categorical_code"))
-            continue
-        thr = _quantile_thresholds(col, n_thresholds)
-        if thr.size == 0:
-            # Degenerate column → constant 0 feature (solver will ignore via obj)
-            cols.append(np.zeros(n, dtype=float))
-            meta.append((j, None, "threshold"))
-            continue
-        for t in thr:
-            b = np.zeros(n, dtype=float)
-            mask = np.isfinite(col)
-            b[mask] = (col[mask] <= float(t)).astype(float)
-            cols.append(b)
-            meta.append((j, float(t), "threshold"))
-
-    if not cols:
-        raise ValueError("OCT binarization produced zero features")
-    return np.column_stack(cols), meta
+    """Backward-compatible hard binarization (returns hard bits only)."""
+    _soft, X_hard, meta, _info = encode_oct_features(
+        X,
+        feature_kinds=feature_kinds,
+        n_thresholds=n_thresholds,
+        binarize="already_binary" if already_binary else "hard",
+        already_binary=already_binary,
+    )
+    return X_hard, meta
 
 
 def _ancestors(leaf: int, n_branch: int) -> List[Tuple[int, str]]:
@@ -348,7 +480,7 @@ def _extract_tree_from_solution(
     def feature_at(t: int) -> Tuple[int, float, str]:
         j_bin = int(np.argmax(a[:, t]))
         src, thr, kind = bin_meta[j_bin]
-        if kind == "threshold":
+        if kind in ("threshold", "soft_threshold", "soft_presence"):
             return src, float(thr) if thr is not None else 0.0, kind
         # binary / categorical_code: split on encoded value <= 0.5 goes left
         return src, 0.5, kind
@@ -375,12 +507,12 @@ def _extract_tree_from_solution(
         feat, thr, kind = feature_at(t)
         # OCT routing on a binary indicator b: left means b==0, right means b==1.
         # Our sklearn-style walker uses left := (x <= threshold).
-        # - For raw binary x: b=x, threshold 0.5 → left is x==0. OK.
-        # - For threshold indicator b=I(x<=τ): left means b==0 ⇒ x>τ, which is the
-        #   *right* child of an (x<=τ) split — swap children when materializing.
+        # - binary / soft_presence σ(β(x-c)): hard 1 ⇒ x >= c; left (bit0) ⇒ x < c
+        #   ≈ walker left with threshold c (ties at c go left; rare).
+        # - threshold / soft_threshold ≈ I(x<=τ): left (bit0) ⇒ x>τ → swap for ≤ tree.
         oct_left = build_branch(2 * t_one_based, depth + 1)
         oct_right = build_branch(2 * t_one_based + 1, depth + 1)
-        if kind == "threshold":
+        if kind in ("threshold", "soft_threshold"):
             left, right = oct_right, oct_left
         else:
             left, right = oct_left, oct_right
@@ -402,6 +534,58 @@ def _extract_tree_from_solution(
     return build_branch(1, 0)
 
 
+def _solve_lp(model: _OCTModel, linprog):
+    lb, ub = model.bounds_arrays()
+    bounds_list = list(zip(lb.tolist(), ub.tolist()))
+    lp = linprog(
+        model.c,
+        A_ub=model.A_ub if model.A_ub.size else None,
+        b_ub=model.b_ub if model.A_ub.size else None,
+        A_eq=model.A_eq if model.A_eq.size else None,
+        b_eq=model.b_eq if model.A_eq.size else None,
+        bounds=bounds_list,
+        method="highs",
+    )
+    if not lp.success:
+        raise RuntimeError(f"OCT LP relaxation failed: {lp.message}")
+    return lp, np.asarray(lp.x, dtype=float), float(lp.fun)
+
+
+def _solve_mip(model: _OCTModel, milp, Bounds, LinearConstraint, time_limit):
+    lb, ub = model.bounds_arrays()
+    A_rows = []
+    bl = []
+    bu = []
+    if model.A_eq.size:
+        A_rows.append(model.A_eq)
+        bl.append(model.b_eq)
+        bu.append(model.b_eq)
+    if model.A_ub.size:
+        A_rows.append(model.A_ub)
+        bl.append(np.full(model.A_ub.shape[0], -np.inf))
+        bu.append(model.b_ub)
+    A = np.vstack(A_rows)
+    b_l = np.concatenate(bl)
+    b_u = np.concatenate(bu)
+    constraints = LinearConstraint(A, b_l, b_u)
+    options: Dict[str, Any] = {}
+    if time_limit is not None:
+        options["time_limit"] = float(time_limit)
+    mip = milp(
+        model.c,
+        constraints=constraints,
+        bounds=Bounds(lb, ub),
+        integrality=model.integrality(),
+        options=options or None,
+    )
+    if mip.x is None:
+        raise RuntimeError(f"OCT MILP failed: {mip.message}")
+    mip_x = np.asarray(mip.x, dtype=float)
+    mip_obj = float(mip.fun) if mip.fun is not None else float(model.c @ mip_x)
+    mip_status = "optimal" if mip.status == 0 else str(mip.message)
+    return mip_x, mip_obj, mip_status
+
+
 def fit_oct_classifier(
     X: np.ndarray,
     y: np.ndarray,
@@ -412,9 +596,20 @@ def fit_oct_classifier(
     time_limit: Optional[float] = 60.0,
     n_thresholds: int = 3,
     already_binary: bool = False,
+    binarize: str = "hard",
+    soft_steepness: float = 10.0,
+    soft_cutoff: float = 0.5,
+    lp_use_soft: bool = False,
     n_classes: int = 2,
 ) -> Tuple[Any, OCTSolveInfo, Dict[str, Any]]:
     """Fit a globally optimal shallow classification tree via LP then MILP.
+
+    Soft binarization (``binarize='sigmoid'|'tanh'``) produces a C∞ surrogate in
+    (0, 1); the MIP and mutation paths always use the hard readout
+    ``1{soft >= soft_cutoff}``. When ``lp_use_soft=False`` (default), the LP also
+    uses hard bits so ``oct_lp_bound_`` certifies the MIP. When ``True``, the LP
+    sees soft fractional encodings as a differentiable surrogate — informative,
+    but **not** a rigorous dual bound for the hard-feature MIP.
 
     Returns
     -------
@@ -437,72 +632,47 @@ def fit_oct_classifier(
     if set(np.unique(y).tolist()) - {0, 1}:
         raise ValueError("OCT backend expects binary labels encoded as 0/1")
 
-    X_bin, bin_meta = binarize_features(
+    X_soft, X_hard, bin_meta, enc_info = encode_oct_features(
         X,
         feature_kinds=feature_kinds,
         n_thresholds=n_thresholds,
+        binarize=binarize,
         already_binary=already_binary,
+        soft_steepness=soft_steepness,
+        soft_cutoff=soft_cutoff,
     )
-    model = _OCTModel(X_bin, y.astype(float), max_depth=max_depth, complexity=complexity)
-    lb, ub = model.bounds_arrays()
-    bounds_list = list(zip(lb.tolist(), ub.tolist()))
+
+    use_soft_lp = bool(lp_use_soft) and enc_info["mode"] in ("sigmoid", "tanh")
+    X_lp = X_soft if use_soft_lp else X_hard
+
+    # MIP always on hard readout (integer gene-presence bits / crisp thresholds)
+    model_mip = _OCTModel(
+        X_hard, y.astype(float), max_depth=max_depth, complexity=complexity
+    )
 
     # --- Phase 1: LP relaxation ---
-    lp = linprog(
-        model.c,
-        A_ub=model.A_ub if model.A_ub.size else None,
-        b_ub=model.b_ub if model.A_ub.size else None,
-        A_eq=model.A_eq if model.A_eq.size else None,
-        b_eq=model.b_eq if model.A_eq.size else None,
-        bounds=bounds_list,
-        method="highs",
-    )
-    if not lp.success:
-        raise RuntimeError(f"OCT LP relaxation failed: {lp.message}")
-
-    lp_bound = float(lp.fun)
-    lp_x = np.asarray(lp.x, dtype=float)
-    # Check integrality on a, c, z blocks
-    int_slice = lp_x[model.off_a : model.off_z + model.n * model.n_leaf]
-    lp_integer = bool(np.all(np.abs(int_slice - np.rint(int_slice)) <= 1e-5))
-
-    mip_x = lp_x
-    mip_obj = lp_bound
-    mip_status = "lp_integer"
-    if not lp_integer:
-        # --- Phase 2: MILP ---
-        # Convert eq to two-sided LinearConstraint together with ub
-        # SciPy milp: one LinearConstraint with finite lb/ub per row.
-        A_rows = []
-        bl = []
-        bu = []
-        if model.A_eq.size:
-            A_rows.append(model.A_eq)
-            bl.append(model.b_eq)
-            bu.append(model.b_eq)
-        if model.A_ub.size:
-            A_rows.append(model.A_ub)
-            bl.append(np.full(model.A_ub.shape[0], -np.inf))
-            bu.append(model.b_ub)
-        A = np.vstack(A_rows)
-        b_l = np.concatenate(bl)
-        b_u = np.concatenate(bu)
-        constraints = LinearConstraint(A, b_l, b_u)
-        options: Dict[str, Any] = {}
-        if time_limit is not None:
-            options["time_limit"] = float(time_limit)
-        mip = milp(
-            model.c,
-            constraints=constraints,
-            bounds=Bounds(lb, ub),
-            integrality=model.integrality(),
-            options=options or None,
+    if use_soft_lp:
+        model_lp = _OCTModel(
+            X_lp, y.astype(float), max_depth=max_depth, complexity=complexity
         )
-        if mip.x is None:
-            raise RuntimeError(f"OCT MILP failed: {mip.message}")
-        mip_x = np.asarray(mip.x, dtype=float)
-        mip_obj = float(mip.fun) if mip.fun is not None else float(model.c @ mip_x)
-        mip_status = "optimal" if mip.status == 0 else str(mip.message)
+    else:
+        model_lp = model_mip
+
+    lp, lp_x, lp_bound = _solve_lp(model_lp, linprog)
+    int_slice = lp_x[model_lp.off_a : model_lp.off_z + model_lp.n * model_lp.n_leaf]
+    lp_integer = bool(np.all(np.abs(int_slice - np.rint(int_slice)) <= 1e-5))
+    # Soft-LP integer solution is not automatically feasible for the hard MIP
+    lp_integer_for_mip = lp_integer and (not use_soft_lp)
+
+    mip_x = lp_x if lp_integer_for_mip else None
+    mip_obj = lp_bound if lp_integer_for_mip else None
+    mip_status = "lp_integer" if lp_integer_for_mip else ""
+    if not lp_integer_for_mip:
+        mip_x, mip_obj, mip_status = _solve_mip(
+            model_mip, milp, Bounds, LinearConstraint, time_limit
+        )
+
+    assert mip_x is not None and mip_obj is not None
 
     gap = 0.0
     if abs(mip_obj) > 1e-12:
@@ -511,26 +681,34 @@ def fit_oct_classifier(
         gap = max(0.0, mip_obj - lp_bound)
 
     tree = _extract_tree_from_solution(
-        model, np.rint(mip_x), bin_meta=bin_meta, n_classes=n_classes
+        model_mip, np.rint(mip_x), bin_meta=bin_meta, n_classes=n_classes
     )
     info = OCTSolveInfo(
         lp_bound=lp_bound,
         mip_objective=mip_obj,
         gap=float(gap),
-        lp_integer=lp_integer,
+        lp_integer=lp_integer_for_mip,
         lp_status="optimal" if lp.success else str(lp.message),
         mip_status=mip_status,
-        n_branch_nodes=model.n_branch,
-        n_leaves=model.n_leaf,
-        n_binarized_features=model.p,
+        n_branch_nodes=model_mip.n_branch,
+        n_leaves=model_mip.n_leaf,
+        n_binarized_features=model_mip.p,
         complexity_penalty=complexity,
         time_limit=time_limit,
+        binarize_mode=enc_info["mode"],
+        soft_steepness=enc_info["soft_steepness"],
+        lp_used_soft=use_soft_lp,
+        lp_bound_is_certificate=not use_soft_lp,
     )
     state = {
         "bin_meta": bin_meta,
         "max_depth": max_depth,
-        "X_bin_train_shape": X_bin.shape,
+        "X_soft_train_shape": X_soft.shape,
+        "X_hard_train_shape": X_hard.shape,
         "feature_kinds": feature_kinds,
+        "encode_info": enc_info,
+        "X_soft_train": X_soft,
+        "X_hard_train": X_hard,
     }
     return tree, info, state
 

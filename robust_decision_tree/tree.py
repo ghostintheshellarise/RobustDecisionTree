@@ -317,8 +317,11 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
     gosdt_regularization, gosdt_time_limit, gosdt_n_estimators, gosdt_allow_small_reg,
     gosdt_verbose :
         Passed through when ``backend='gosdt'``.
-    oct_complexity, oct_time_limit, oct_n_thresholds, oct_already_binary :
-        Passed through when ``backend='oct'``.
+    oct_complexity, oct_time_limit, oct_n_thresholds, oct_already_binary,
+    oct_binarize, oct_soft_steepness, oct_soft_cutoff, oct_lp_use_soft :
+        Passed through when ``backend='oct'``. Soft modes (``sigmoid``/``tanh``)
+        map continuous scores with steepness ``oct_soft_steepness``; MIP paths
+        use hard readout at ``oct_soft_cutoff`` (default 0.5).
     random_state : int or None
     """
 
@@ -349,6 +352,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         oct_time_limit: Optional[float] = 60.0,
         oct_n_thresholds: int = 3,
         oct_already_binary: bool = False,
+        oct_binarize: str = "hard",
+        oct_soft_steepness: float = 10.0,
+        oct_soft_cutoff: float = 0.5,
+        oct_lp_use_soft: bool = False,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -375,6 +382,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         self.oct_time_limit = oct_time_limit
         self.oct_n_thresholds = oct_n_thresholds
         self.oct_already_binary = oct_already_binary
+        self.oct_binarize = oct_binarize
+        self.oct_soft_steepness = oct_soft_steepness
+        self.oct_soft_cutoff = oct_soft_cutoff
+        self.oct_lp_use_soft = oct_lp_use_soft
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):
@@ -392,6 +403,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             raise ValueError("oct_complexity must be >= 0")
         if self.oct_n_thresholds < 1:
             raise ValueError("oct_n_thresholds must be >= 1")
+        if self.oct_soft_steepness < 0:
+            raise ValueError("oct_soft_steepness must be >= 0")
+        if not (0.0 < self.oct_soft_cutoff < 1.0):
+            raise ValueError("oct_soft_cutoff must be in (0, 1)")
 
         y = np.asarray(y)
         self.classes_, y_enc = np.unique(y, return_inverse=True)
@@ -451,6 +466,10 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                 time_limit=self.oct_time_limit,
                 n_thresholds=self.oct_n_thresholds,
                 already_binary=self.oct_already_binary,
+                binarize=self.oct_binarize,
+                soft_steepness=self.oct_soft_steepness,
+                soft_cutoff=self.oct_soft_cutoff,
+                lp_use_soft=self.oct_lp_use_soft,
                 n_classes=self.n_classes_,
             )
             self.tree_ = tree
@@ -459,6 +478,8 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             self.oct_lp_bound_ = info.lp_bound
             self.oct_mip_objective_ = info.mip_objective
             self.oct_gap_ = info.gap
+            self.oct_binarize_mode_ = info.binarize_mode
+            self.oct_lp_bound_is_certificate_ = info.lp_bound_is_certificate
             return self
 
         self.tree_ = self._grow(X_enc, y_enc, depth=0, sample_weight=sample_weight)
@@ -545,6 +566,10 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         oct_time_limit: Optional[float] = 60.0,
         oct_n_thresholds: int = 3,
         oct_already_binary: bool = False,
+        oct_binarize: str = "hard",
+        oct_soft_steepness: float = 10.0,
+        oct_soft_cutoff: float = 0.5,
+        oct_lp_use_soft: bool = False,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -571,6 +596,10 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         self.oct_time_limit = oct_time_limit
         self.oct_n_thresholds = oct_n_thresholds
         self.oct_already_binary = oct_already_binary
+        self.oct_binarize = oct_binarize
+        self.oct_soft_steepness = oct_soft_steepness
+        self.oct_soft_cutoff = oct_soft_cutoff
+        self.oct_lp_use_soft = oct_lp_use_soft
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):

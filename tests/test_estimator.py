@@ -353,3 +353,88 @@ def test_oct_rejects_multiclass():
         pytest.skip("scipy not available")
     with pytest.raises(ValueError, match="binary"):
         clf.fit(X, y)
+
+
+def test_soft_activation_sigmoid_tanh_and_hard_readout():
+    from robust_decision_tree._oct import hard_readout, soft_activation
+
+    z = np.array([-10.0, 0.0, 10.0])
+    sig = soft_activation(z, "sigmoid")
+    th = soft_activation(z, "tanh")
+    assert np.all((sig > 0) & (sig < 1))
+    assert np.all((th > 0) & (th < 1))
+    assert abs(sig[1] - 0.5) < 1e-9
+    assert abs(th[1] - 0.5) < 1e-9
+    assert sig[0] < 0.01 and sig[2] > 0.99
+    hard = hard_readout(sig, cutoff=0.5)
+    np.testing.assert_array_equal(hard, np.array([0.0, 1.0, 1.0]))
+
+
+def test_soft_steepness_approaches_step():
+    from robust_decision_tree._oct import soft_activation
+
+    x = np.linspace(-1, 1, 21)
+    mild = soft_activation(2.0 * x, "sigmoid")
+    sharp = soft_activation(40.0 * x, "sigmoid")
+    # Sharper curve is closer to {0,1} away from the origin
+    assert np.mean(np.minimum(sharp, 1 - sharp)) < np.mean(np.minimum(mild, 1 - mild))
+
+
+@pytest.mark.parametrize("kind", ["sigmoid", "tanh"])
+def test_oct_soft_binarize_continuous_scores(kind):
+    # Continuous "mutation scores" → soft encode → hard 0.5 readout → OCT
+    rng = np.random.default_rng(0)
+    scores = rng.normal(size=(24, 2))
+    # Label: gene0 high AND gene1 low-ish
+    y = ((scores[:, 0] > 0) & (scores[:, 1] < 0.25)).astype(int)
+    # Ensure both classes present
+    if y.min() == y.max():
+        y[0] = 1 - y[0]
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        max_depth=2,
+        oct_binarize=kind,
+        oct_soft_steepness=12.0,
+        oct_soft_cutoff=0.5,
+        oct_n_thresholds=1,
+        oct_complexity=0.0,
+        oct_time_limit=30,
+        random_state=0,
+    )
+    try:
+        clf.fit(scores, y)
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    assert clf.oct_binarize_mode_ == kind
+    assert clf.oct_lp_bound_is_certificate_ is True
+    pred = clf.predict(scores)
+    assert pred.shape == (scores.shape[0],)
+    paths = clf.get_decision_paths(feature_names=["GENE_A", "GENE_B"])
+    assert len(paths) == 4
+    soft = clf.oct_state_["X_soft_train"]
+    hard = clf.oct_state_["X_hard_train"]
+    assert soft.shape == hard.shape
+    assert np.all((soft >= 0) & (soft <= 1))
+    assert set(np.unique(hard)).issubset({0.0, 1.0})
+
+
+def test_oct_lp_use_soft_marks_non_certificate():
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(20, 2))
+    y = (X[:, 0] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        max_depth=1,
+        oct_binarize="sigmoid",
+        oct_soft_steepness=8.0,
+        oct_n_thresholds=1,
+        oct_lp_use_soft=True,
+        oct_complexity=0.0,
+        oct_time_limit=20,
+    )
+    try:
+        clf.fit(X, y)
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    assert clf.oct_info_.lp_used_soft is True
+    assert clf.oct_lp_bound_is_certificate_ is False
