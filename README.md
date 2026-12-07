@@ -6,10 +6,20 @@ alternatives to fragile greedy CART:
 - **MinimaxSplit** — minimize the *maximum* child impurity/variance
 - **Cyclic coordinate schedules** — balanced feature usage during growth
 - **Hoeffding cautious splitting** — optional (`use_hoeffding=True`)
-- **GOSDT backend** — optional global optimal sparse trees (`backend="gosdt"`)
-- **OCT LP→MILP backend** — global Optimal Classification Tree: LP bound then MILP (`backend="oct"`)
+- **OCT LP→MILP backend** — **recommended for cancer gene mutation-path analysis** (`backend="oct"`): LP bound, MILP tree, soft encode, lift, path export
+- **GOSDT backend** — kept for **other** global sparse classification (`backend="gosdt"`); not the mutation-path product path
 - **Categorical features & missing values** — subset splits + learned missing direction
 - Cheap optional `adversarial_epsilon` margin (default `0`); full GROOT deferred
+
+### Which backend?
+
+| Use case | Backend |
+| --- | --- |
+| Cancer gene mutation paths, LP certificate, soft→hard genes, lift review | **`oct`** (preferred) |
+| General global sparse trees elsewhere (DP / GOSDT package) | `gosdt` |
+| Fast stabilized CART-like growth / ensembles | `greedy` (default) |
+
+Both `oct` and `gosdt` stay in the API; mutation-path workflows should call `backend="oct"`.
 
 ## Install
 
@@ -124,14 +134,8 @@ X, y = load_breast_cancer(return_X_y=True)
 clf = RobustDecisionTreeClassifier(max_depth=5, min_samples_leaf=5)
 clf.fit(X, y)
 
-# Optional GOSDT (requires robust-decision-tree[gosdt])
-gosdt_clf = RobustDecisionTreeClassifier(
-    backend="gosdt", max_depth=4, gosdt_regularization=0.05, gosdt_time_limit=60
-)
-gosdt_clf.fit(X, y)
-
-# Optional OCT: LP relaxation bound, then MILP optimal tree (requires [oct]/scipy)
-# Soft sigmoid encode continuous scores; MIP/paths use hard 0.5 readout
+# Mutation paths (recommended): OCT LP→MILP (requires [oct]/scipy)
+# Soft sigmoid encode continuous scores; MIP/paths use hard 0.5 readout + lift
 oct_clf = RobustDecisionTreeClassifier(
     backend="oct",
     max_depth=2,
@@ -144,6 +148,13 @@ oct_clf = RobustDecisionTreeClassifier(
 )
 oct_clf.fit(X[:80], y[:80])
 print("OCT LP bound", oct_clf.oct_lp_bound_, "MIP", oct_clf.oct_mip_objective_)
+print(oct_clf.get_decision_paths()[:2])
+
+# Elsewhere: optional GOSDT global sparse trees (requires [gosdt])
+gosdt_clf = RobustDecisionTreeClassifier(
+    backend="gosdt", max_depth=4, gosdt_regularization=0.05, gosdt_time_limit=60
+)
+gosdt_clf.fit(X, y)
 
 bag = BaggingClassifier(
     estimator=RobustDecisionTreeClassifier(max_depth=4),
@@ -165,8 +176,11 @@ clf.fit([["a", 1.0], ["b", np.nan], ["a", 0.5]], [0, 1, 0])
 
 | Class | Backends | Methods |
 | --- | --- | --- |
-| `RobustDecisionTreeClassifier` | `greedy`, `gosdt`, `oct` | `fit`, `predict`, `predict_proba`, `get_decision_paths` |
+| `RobustDecisionTreeClassifier` | `greedy`, `gosdt`, `oct` | `fit`, `predict`, `predict_proba`; `get_decision_paths` / `get_branch_lifts` on greedy/`oct` |
 | `RobustDecisionTreeRegressor` | `greedy` only | `fit`, `predict` |
+
+**Product guidance:** use **`backend="oct"`** for mutation-path analysis; keep
+**`backend="gosdt"`** for other global sparse classification. Both extras remain.
 
 Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT and
 OCT do **not** support `sample_weight`. OCT is binary classification only in
@@ -191,7 +205,7 @@ python examples/basic_usage.py
 
 ## Design
 
-- Stabilized single-tree mechanisms: MinimaxSplit, cyclic features, Hoeffding, GOSDT, OCT.
-- OCT (`backend="oct"`): solve the LP relaxation for a dual bound, then the MILP for an
-  optimal integer tree (SciPy HiGHS). See package docs / Project note
-  `lp-mip-global-objective.md` for API, cancer mutation-path mapping, and solver deps.
+- Stabilized single-tree mechanisms: MinimaxSplit, cyclic features, Hoeffding, OCT, GOSDT.
+- **Mutation paths → OCT** (`backend="oct"`): LP dual bound, MILP tree, soft encode, lift
+  (SciPy HiGHS). See Project note `lp-mip-global-objective.md`.
+- **Elsewhere → GOSDT** (`backend="gosdt"`) when you want the DP sparse-tree package path.
