@@ -318,10 +318,13 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
     gosdt_verbose :
         Passed through when ``backend='gosdt'``.
     oct_complexity, oct_time_limit, oct_n_thresholds, oct_already_binary,
-    oct_binarize, oct_soft_steepness, oct_soft_cutoff, oct_lp_use_soft :
-        Passed through when ``backend='oct'``. Soft modes (``sigmoid``/``tanh``)
-        map continuous scores with steepness ``oct_soft_steepness``; MIP paths
-        use hard readout at ``oct_soft_cutoff`` (default 0.5).
+    oct_binarize, oct_soft_steepness, oct_soft_cutoff, oct_lp_use_soft,
+    oct_train, oct_learning_rate, oct_max_iter, oct_learn_steepness,
+    oct_split_steepness :
+        Passed through when ``backend='oct'``. ``oct_train='milp'`` (default)
+        is the certifying LP→MILP path. ``oct_train='gradient'`` differentiates
+        a sigmoid/tanh encoding and soft tree by gradient descent; ``predict``
+        still uses a hard 0.5 readout.
     random_state : int or None
     """
 
@@ -356,6 +359,11 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         oct_soft_steepness: float = 10.0,
         oct_soft_cutoff: float = 0.5,
         oct_lp_use_soft: bool = False,
+        oct_train: str = "milp",
+        oct_learning_rate: float = 0.05,
+        oct_max_iter: int = 200,
+        oct_learn_steepness: bool = False,
+        oct_split_steepness: Optional[float] = None,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -386,6 +394,11 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         self.oct_soft_steepness = oct_soft_steepness
         self.oct_soft_cutoff = oct_soft_cutoff
         self.oct_lp_use_soft = oct_lp_use_soft
+        self.oct_train = oct_train
+        self.oct_learning_rate = oct_learning_rate
+        self.oct_max_iter = oct_max_iter
+        self.oct_learn_steepness = oct_learn_steepness
+        self.oct_split_steepness = oct_split_steepness
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):
@@ -407,6 +420,14 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             raise ValueError("oct_soft_steepness must be >= 0")
         if not (0.0 < self.oct_soft_cutoff < 1.0):
             raise ValueError("oct_soft_cutoff must be in (0, 1)")
+        if self.oct_train not in ("milp", "gradient"):
+            raise ValueError("oct_train must be 'milp' or 'gradient'")
+        if self.oct_learning_rate <= 0:
+            raise ValueError("oct_learning_rate must be > 0")
+        if self.oct_max_iter < 1:
+            raise ValueError("oct_max_iter must be >= 1")
+        if self.oct_split_steepness is not None and self.oct_split_steepness <= 0:
+            raise ValueError("oct_split_steepness must be > 0")
 
         y = np.asarray(y)
         self.classes_, y_enc = np.unique(y, return_inverse=True)
@@ -455,6 +476,43 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                     "backend='oct' does not support sample_weight "
                     "(use backend='greedy' for AdaBoost / weighted fits)"
                 )
+            if self.oct_train == "gradient":
+                from ._soft_oct import fit_soft_oct
+
+                soft = fit_soft_oct(
+                    X_enc,
+                    y_enc.astype(float),
+                    max_depth=self.max_depth if self.max_depth is not None else 2,
+                    binarize=self.oct_binarize,
+                    soft_steepness=self.oct_soft_steepness,
+                    split_steepness=self.oct_split_steepness,
+                    complexity=self.oct_complexity,
+                    learning_rate=self.oct_learning_rate,
+                    max_iter=self.oct_max_iter,
+                    learn_steepness=self.oct_learn_steepness,
+                    random_state=self.random_state,
+                    n_classes=self.n_classes_,
+                )
+                self.tree_ = soft.tree
+                self.oct_train_ = "gradient"
+                self.oct_loss_ = soft.loss
+                self.oct_loss_curve_ = soft.loss_curve
+                self.oct_state_ = {
+                    "centers": soft.centers,
+                    "steepness": soft.steepness,
+                    "feature_logits": soft.feature_logits,
+                    "leaf_logits": soft.leaf_logits,
+                    "binarize": soft.binarize,
+                    "standardized": soft.standardized,
+                }
+                self.oct_binarize_mode_ = soft.binarize
+                self.oct_lp_bound_ = None
+                self.oct_mip_objective_ = None
+                self.oct_gap_ = None
+                self.oct_lp_bound_is_certificate_ = False
+                self.oct_info_ = None
+                return self
+
             from ._oct import fit_oct_classifier
 
             tree, info, state = fit_oct_classifier(
@@ -480,6 +538,7 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             self.oct_gap_ = info.gap
             self.oct_binarize_mode_ = info.binarize_mode
             self.oct_lp_bound_is_certificate_ = info.lp_bound_is_certificate
+            self.oct_train_ = "milp"
             return self
 
         self.tree_ = self._grow(X_enc, y_enc, depth=0, sample_weight=sample_weight)
@@ -570,6 +629,11 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         oct_soft_steepness: float = 10.0,
         oct_soft_cutoff: float = 0.5,
         oct_lp_use_soft: bool = False,
+        oct_train: str = "milp",
+        oct_learning_rate: float = 0.05,
+        oct_max_iter: int = 200,
+        oct_learn_steepness: bool = False,
+        oct_split_steepness: Optional[float] = None,
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -600,6 +664,11 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         self.oct_soft_steepness = oct_soft_steepness
         self.oct_soft_cutoff = oct_soft_cutoff
         self.oct_lp_use_soft = oct_lp_use_soft
+        self.oct_train = oct_train
+        self.oct_learning_rate = oct_learning_rate
+        self.oct_max_iter = oct_max_iter
+        self.oct_learn_steepness = oct_learn_steepness
+        self.oct_split_steepness = oct_split_steepness
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):

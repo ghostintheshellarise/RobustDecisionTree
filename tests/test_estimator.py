@@ -418,6 +418,74 @@ def test_oct_soft_binarize_continuous_scores(kind):
     assert set(np.unique(hard)).issubset({0.0, 1.0})
 
 
+def test_oct_gradient_loss_decreases_and_is_deterministic():
+    rng = np.random.default_rng(0)
+    X = rng.normal(size=(40, 3))
+    y = (X[:, 0] > 0).astype(int)
+    kw = dict(
+        backend="oct",
+        oct_train="gradient",
+        max_depth=2,
+        oct_binarize="sigmoid",
+        oct_soft_steepness=3.0,
+        oct_complexity=0.0,
+        oct_learning_rate=0.08,
+        oct_max_iter=50,
+        random_state=0,
+    )
+    clf = RobustDecisionTreeClassifier(**kw)
+    clf.fit(X, y)
+    curve = clf.oct_loss_curve_
+    assert curve[-1] < curve[0]
+    pred = clf.predict(X)
+    proba = clf.predict_proba(X)
+    assert pred.shape == (X.shape[0],)
+    assert np.isfinite(pred.astype(float)).all()
+    assert proba.shape == (X.shape[0], 2)
+    assert np.allclose(proba.sum(axis=1), 1.0)
+    assert clf.oct_lp_bound_is_certificate_ is False
+    assert clf.oct_train_ == "gradient"
+    paths = clf.get_decision_paths(["GENE_A", "GENE_B", "GENE_C"])
+    assert len(paths) == 4
+    clf2 = RobustDecisionTreeClassifier(**kw)
+    clf2.fit(X, y)
+    assert np.array_equal(clf.predict(X), clf2.predict(X))
+
+
+def test_oct_gradient_tanh_finite():
+    rng = np.random.default_rng(1)
+    X = rng.normal(size=(24, 2))
+    y = (X[:, 1] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="gradient",
+        oct_binarize="tanh",
+        max_depth=1,
+        oct_soft_steepness=2.0,
+        oct_max_iter=20,
+        oct_learning_rate=0.05,
+        random_state=1,
+    )
+    clf.fit(X, y)
+    pred = clf.predict(X)
+    assert np.isfinite(pred.astype(float)).all()
+    assert set(np.unique(pred)).issubset(set(clf.classes_))
+
+
+def test_oct_gradient_rejects_hard_binarize():
+    X = np.array([[0.0, 1.0], [1.0, 0.0], [0.2, 0.8], [0.9, 0.1]])
+    y = np.array([0, 1, 0, 1])
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="gradient",
+        oct_binarize="hard",
+        max_depth=1,
+        oct_max_iter=5,
+    )
+    with pytest.raises(ValueError, match="sigmoid"):
+        clf.fit(X, y)
+
+
 def test_oct_lp_use_soft_marks_non_certificate():
     rng = np.random.default_rng(1)
     X = rng.normal(size=(20, 2))

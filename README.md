@@ -172,7 +172,9 @@ Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT and
 OCT do **not** support `sample_weight`. OCT is binary classification only in
 v0.3; after fit it exposes `oct_lp_bound_`, `oct_mip_objective_`, `oct_gap_`,
 and soft-binarize flags (`oct_binarize`, `oct_soft_steepness`, `oct_soft_cutoff`).
-MIP mutation paths always use the hard 0.5 readout.
+`oct_train="milp"` (default) is the certifying LP→MILP path.
+`oct_train="gradient"` differentiates the soft encoding and tree with Adam;
+`predict` still hard-thresholds at 0.5 and does not carry an LP certificate.
 
 ## Tests / example
 
