@@ -6,13 +6,24 @@ alternatives to fragile greedy CART:
 - **MinimaxSplit** — minimize the *maximum* child impurity/variance
 - **Cyclic coordinate schedules** — balanced feature usage during growth
 - **Hoeffding cautious splitting** — optional (`use_hoeffding=True`)
-- **GOSDT backend** — optional global optimal sparse trees (`backend="gosdt"`)
+- **OCT LP→MILP backend** — **recommended for cancer gene mutation-path analysis** (`backend="oct"`): LP bound, MILP tree, soft encode, lift, path export
+- **GOSDT backend** — kept for **other** global sparse classification (`backend="gosdt"`); not the mutation-path product path
 - **Categorical features & missing values** — subset splits + learned missing direction
 - Cheap optional `adversarial_epsilon` margin (default `0`); full GROOT deferred
 
+### Which backend?
+
+| Use case | Backend |
+| --- | --- |
+| Cancer gene mutation paths, LP certificate, soft→hard genes, lift review | **`oct`** (preferred) |
+| General global sparse trees elsewhere (DP / GOSDT package) | `gosdt` |
+| Fast stabilized CART-like growth / ensembles | `greedy` (default) |
+
+Both `oct` and `gosdt` stay in the API; mutation-path workflows should call `backend="oct"`.
+
 ## Install
 
-From this package directory (`docs/robust-decision-tree/`):
+From this package directory:
 
 ```bash
 # core (greedy backend) — editable, notebook-friendly
@@ -20,6 +31,14 @@ pip install -e .
 
 # with GOSDT optional dependency
 pip install -e ".[gosdt]"
+
+# with OCT LP→MILP (SciPy HiGHS; often already present via sklearn)
+pip install -e ".[oct]"
+
+# optional soft-training accelerators (gradient / hybrid soft phase)
+pip install -e ".[torch]"   # CUDA / MPS / CPU via PyTorch
+pip install -e ".[mlx]"     # Apple Silicon Metal via MLX
+pip install -e ".[accel]"   # both torch + mlx extras
 
 # from a built wheel
 python -m build
@@ -38,7 +57,21 @@ Extras:
 | Extra | Adds |
 | --- | --- |
 | `gosdt` | `gosdt>=1.0`, `pandas` |
+| `oct` | `scipy>=1.9` (LP/MILP via HiGHS) |
+| `torch` | `torch>=2` for CUDA / MPS / CPU soft training |
+| `mlx` | `mlx` on Apple Silicon (Metal) for soft training |
+| `accel` | `torch` + `mlx` |
 | `dev` | `pytest`, `build`, `twine`, `pandas` |
+
+### OCT solvers vs accelerators
+
+| Stage | Default | Optional |
+| --- | --- | --- |
+| LP / MILP (`oct_train='milp'` or hybrid MILP phase) | SciPy **HiGHS** (CPU) via `oct_solver='auto'/'highs'` | Commercial MIP plugs deferred |
+| Soft gradient (`oct_train='gradient'` or hybrid soft phase) | **NumPy** Adam | **PyTorch** (`oct_accelerator='torch'`) or **MLX** (`'mlx'`) |
+
+Auto-select for soft training (`oct_accelerator='auto'`): MLX → Torch+CUDA → Torch+MPS → NumPy.
+Override with `oct_accelerator` / `oct_device`. After fit: `oct_accelerator_`, `oct_device_`, `oct_solver_`.
 
 ### Project URLs
 
@@ -119,7 +152,23 @@ X, y = load_breast_cancer(return_X_y=True)
 clf = RobustDecisionTreeClassifier(max_depth=5, min_samples_leaf=5)
 clf.fit(X, y)
 
-# Optional GOSDT (requires robust-decision-tree[gosdt])
+# Mutation paths (recommended): OCT LP→MILP (requires [oct]/scipy)
+# Soft sigmoid encode continuous scores; MIP/paths use hard 0.5 readout + lift
+oct_clf = RobustDecisionTreeClassifier(
+    backend="oct",
+    max_depth=2,
+    oct_binarize="sigmoid",
+    oct_soft_steepness=10.0,
+    oct_soft_cutoff=0.5,
+    oct_n_thresholds=1,
+    oct_complexity=0.01,
+    oct_time_limit=30,
+)
+oct_clf.fit(X[:80], y[:80])
+print("OCT LP bound", oct_clf.oct_lp_bound_, "MIP", oct_clf.oct_mip_objective_)
+print(oct_clf.get_decision_paths()[:2])
+
+# Elsewhere: optional GOSDT global sparse trees (requires [gosdt])
 gosdt_clf = RobustDecisionTreeClassifier(
     backend="gosdt", max_depth=4, gosdt_regularization=0.05, gosdt_time_limit=60
 )
@@ -145,20 +194,38 @@ clf.fit([["a", 1.0], ["b", np.nan], ["a", 0.5]], [0, 1, 0])
 
 | Class | Backends | Methods |
 | --- | --- | --- |
-| `RobustDecisionTreeClassifier` | `greedy`, `gosdt` | `fit`, `predict`, `predict_proba` |
+| `RobustDecisionTreeClassifier` | `greedy`, `gosdt`, `oct` | `fit`, `predict`, `predict_proba`; `get_decision_paths` / `get_branch_lifts` on greedy/`oct` |
 | `RobustDecisionTreeRegressor` | `greedy` only | `fit`, `predict` |
 
-Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT does
-**not** support `sample_weight`.
+**Product guidance:** use **`backend="oct"`** for mutation-path analysis; keep
+**`backend="gosdt"`** for other global sparse classification. Both extras remain.
+
+Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT and
+OCT do **not** support `sample_weight`. OCT is binary classification only in
+v0.3; after fit it exposes `oct_lp_bound_`, `oct_mip_objective_`, `oct_gap_`,
+and soft-binarize flags (`oct_binarize`, `oct_soft_steepness`, `oct_soft_cutoff`).
+`oct_train="milp"` (default) is the certifying LP→MILP path (HiGHS).
+`oct_train="gradient"` differentiates the soft encoding and tree with Adam
+on NumPy / Torch / MLX (`oct_accelerator`, `oct_device`);
+`predict` still hard-thresholds at 0.5 and does not carry an LP certificate.
+`oct_train="hybrid"` uses that gradient candidate as a restricted region
+(learned 0.5 cuts, optional `oct_hybrid_top_k`) and then runs LP→MILP to
+certify or improve it (`oct_lp_bound_`). Soft phase may use Metal/CUDA;
+**MILP stays on CPU HiGHS**.
+Path review uses **lift** (support / confidence vs baseline) on complete trees;
+soft pruning is deferred — see `get_decision_paths` / `get_branch_lifts`.
 
 ## Tests / example
 
 ```bash
-pip install -e ".[dev,gosdt]"
+pip install -e ".[dev,gosdt,oct]"
 pytest -q
 python examples/basic_usage.py
 ```
 
 ## Design
 
-See [`../design-robust-decision-tree.md`](../design-robust-decision-tree.md).
+- Stabilized single-tree mechanisms: MinimaxSplit, cyclic features, Hoeffding, OCT, GOSDT.
+- **Mutation paths → OCT** (`backend="oct"`): LP dual bound, MILP tree, soft encode, lift
+  (SciPy HiGHS). See Project note `lp-mip-global-objective.md`.
+- **Elsewhere → GOSDT** (`backend="gosdt"`) when you want the DP sparse-tree package path.
