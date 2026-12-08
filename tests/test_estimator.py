@@ -11,9 +11,14 @@ from sklearn.model_selection import cross_val_score
 
 from robust_decision_tree import (
     GOSDTNotAvailableError,
+    OCTAcceleratorNotAvailableError,
     OCTNotAvailableError,
     RobustDecisionTreeClassifier,
     RobustDecisionTreeRegressor,
+    available_accelerators,
+    probe_accelerators,
+    resolve_accelerator,
+    resolve_mip_solver,
 )
 
 
@@ -626,3 +631,135 @@ def test_oct_lp_use_soft_marks_non_certificate():
         pytest.skip("scipy not available")
     assert clf.oct_info_.lp_used_soft is True
     assert clf.oct_lp_bound_is_certificate_ is False
+
+
+def test_resolve_accelerator_auto_falls_back_to_numpy_without_gpu_stacks():
+    probe = probe_accelerators()
+    assert "numpy" in available_accelerators()
+    assert probe["numpy"]["available"] is True
+    choice = resolve_accelerator("auto", "auto")
+    # On this CI / Linux host without torch/mlx, auto must land on NumPy.
+    if not probe["torch"]["available"] and not probe["mlx"]["available"]:
+        assert choice.name == "numpy"
+        assert choice.device == "cpu"
+    else:
+        assert choice.name in ("numpy", "torch", "mlx")
+    forced = resolve_accelerator("numpy", "cpu")
+    assert forced.label == "numpy:cpu"
+
+
+def test_resolve_accelerator_explicit_missing_raises():
+    probe = probe_accelerators()
+    if not probe["torch"]["available"]:
+        with pytest.raises(OCTAcceleratorNotAvailableError):
+            resolve_accelerator("torch", "auto")
+    if not probe["mlx"]["available"]:
+        with pytest.raises(OCTAcceleratorNotAvailableError):
+            resolve_accelerator("mlx", "auto")
+    with pytest.raises(ValueError):
+        resolve_accelerator("jax", "auto")
+    with pytest.raises(OCTAcceleratorNotAvailableError):
+        resolve_accelerator("numpy", "cuda")
+
+
+def test_resolve_mip_solver_highs():
+    try:
+        choice = resolve_mip_solver("auto")
+    except Exception as exc:  # noqa: BLE001
+        pytest.skip(f"scipy highs unavailable: {exc}")
+    assert choice.name == "highs"
+    assert resolve_mip_solver("highs").name == "highs"
+    with pytest.raises(ValueError):
+        resolve_mip_solver("gurobi")
+
+
+def test_oct_gradient_numpy_accelerator_knob():
+    rng = np.random.default_rng(2)
+    X = rng.normal(size=(30, 3))
+    y = (X[:, 0] + X[:, 1] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="gradient",
+        max_depth=2,
+        oct_binarize="sigmoid",
+        oct_soft_steepness=3.0,
+        oct_complexity=0.0,
+        oct_learning_rate=0.1,
+        oct_max_iter=25,
+        oct_accelerator="numpy",
+        oct_device="cpu",
+        random_state=0,
+    )
+    clf.fit(X, y)
+    assert clf.oct_accelerator_ == "numpy"
+    assert clf.oct_device_ == "cpu"
+    assert clf.oct_solver_ is None
+    assert clf.oct_loss_curve_[-1] <= clf.oct_loss_curve_[0] + 1e-6
+    assert clf.predict(X).shape == (X.shape[0],)
+
+
+@pytest.mark.skipif(
+    "torch" not in available_accelerators(),
+    reason="PyTorch not installed",
+)
+def test_oct_gradient_torch_smoke_when_available():
+    rng = np.random.default_rng(3)
+    X = rng.normal(size=(28, 2))
+    y = (X[:, 0] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="gradient",
+        max_depth=1,
+        oct_binarize="sigmoid",
+        oct_accelerator="torch",
+        oct_device="cpu",
+        oct_max_iter=8,
+        oct_learning_rate=0.05,
+        random_state=0,
+    )
+    clf.fit(X, y)
+    assert clf.oct_accelerator_ == "torch"
+    assert clf.oct_device_ == "cpu"
+    assert np.isfinite(clf.predict(X).astype(float)).all()
+
+
+@pytest.mark.skipif(
+    "mlx" not in available_accelerators(),
+    reason="MLX not installed",
+)
+def test_oct_gradient_mlx_smoke_when_available():
+    rng = np.random.default_rng(4)
+    X = rng.normal(size=(28, 2))
+    y = (X[:, 0] > 0).astype(int)
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        oct_train="gradient",
+        max_depth=1,
+        oct_binarize="sigmoid",
+        oct_accelerator="mlx",
+        oct_max_iter=8,
+        oct_learning_rate=0.05,
+        random_state=0,
+    )
+    clf.fit(X, y)
+    assert clf.oct_accelerator_ == "mlx"
+    assert clf.oct_device_ == "metal"
+
+
+def test_oct_milp_records_highs_solver():
+    X = np.array([[0, 0], [0, 1], [1, 0], [1, 1]], dtype=float)
+    y = np.array([0, 0, 0, 1])
+    clf = RobustDecisionTreeClassifier(
+        backend="oct",
+        max_depth=1,
+        oct_already_binary=True,
+        oct_complexity=0.0,
+        oct_time_limit=20,
+        oct_solver="highs",
+    )
+    try:
+        clf.fit(X, y)
+    except OCTNotAvailableError:
+        pytest.skip("scipy not available")
+    assert clf.oct_solver_ == "highs"
+    assert clf.oct_accelerator_ is None

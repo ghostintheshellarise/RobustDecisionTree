@@ -392,12 +392,15 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
     oct_complexity, oct_time_limit, oct_n_thresholds, oct_already_binary,
     oct_binarize, oct_soft_steepness, oct_soft_cutoff, oct_lp_use_soft,
     oct_train, oct_learning_rate, oct_max_iter, oct_learn_steepness,
-    oct_split_steepness, oct_hybrid_top_k :
+    oct_split_steepness, oct_hybrid_top_k, oct_accelerator, oct_device,
+    oct_solver :
         Passed through when ``backend='oct'``. ``oct_train='milp'`` (default)
         is the certifying LP→MILP path. ``oct_train='gradient'`` differentiates
         a sigmoid/tanh encoding and soft tree by gradient descent; ``predict``
         still uses a hard 0.5 readout. ``oct_train='hybrid'`` runs gradient
         first, then LP→MILP on the learned cuts (optional top-k genes per branch).
+        Soft training may use NumPy / PyTorch / MLX via ``oct_accelerator`` /
+        ``oct_device``; MILP stays on SciPy HiGHS (``oct_solver``).
     random_state : int or None
     """
 
@@ -438,6 +441,9 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         oct_learn_steepness: bool = False,
         oct_split_steepness: Optional[float] = None,
         oct_hybrid_top_k: Optional[int] = None,
+        oct_accelerator: str = "auto",
+        oct_device: str = "auto",
+        oct_solver: str = "auto",
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -474,6 +480,9 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
         self.oct_learn_steepness = oct_learn_steepness
         self.oct_split_steepness = oct_split_steepness
         self.oct_hybrid_top_k = oct_hybrid_top_k
+        self.oct_accelerator = oct_accelerator
+        self.oct_device = oct_device
+        self.oct_solver = oct_solver
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):
@@ -567,11 +576,16 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                     learn_steepness=self.oct_learn_steepness,
                     random_state=self.random_state,
                     n_classes=self.n_classes_,
+                    accelerator=self.oct_accelerator,
+                    device=self.oct_device,
                 )
                 self.tree_ = soft.tree
                 self.oct_train_ = "gradient"
                 self.oct_loss_ = soft.loss
                 self.oct_loss_curve_ = soft.loss_curve
+                self.oct_accelerator_ = soft.accelerator
+                self.oct_device_ = soft.device
+                self.oct_solver_ = None
                 self.oct_state_ = {
                     "centers": soft.centers,
                     "steepness": soft.steepness,
@@ -579,6 +593,8 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                     "leaf_logits": soft.leaf_logits,
                     "binarize": soft.binarize,
                     "standardized": soft.standardized,
+                    "accelerator": soft.accelerator,
+                    "device": soft.device,
                 }
                 self.oct_binarize_mode_ = soft.binarize
                 self.oct_lp_bound_ = None
@@ -607,6 +623,9 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                     time_limit=self.oct_time_limit,
                     hybrid_top_k=self.oct_hybrid_top_k,
                     n_classes=self.n_classes_,
+                    accelerator=self.oct_accelerator,
+                    device=self.oct_device,
+                    solver=self.oct_solver,
                 )
                 self.tree_ = tree
                 self.oct_info_ = info
@@ -621,6 +640,9 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                 self.oct_loss_curve_ = state["gradient_loss_curve"]
                 self.oct_loss_ = state["gradient_loss"]
                 self.oct_binarize_mode_ = info.binarize_mode
+                self.oct_accelerator_ = state.get("accelerator")
+                self.oct_device_ = state.get("device")
+                self.oct_solver_ = info.mip_solver
                 self._annotate_lift(X_enc, y_enc)
                 return self
 
@@ -640,6 +662,7 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
                 soft_cutoff=self.oct_soft_cutoff,
                 lp_use_soft=self.oct_lp_use_soft,
                 n_classes=self.n_classes_,
+                solver=self.oct_solver,
             )
             self.tree_ = tree
             self.oct_info_ = info
@@ -650,6 +673,9 @@ class RobustDecisionTreeClassifier(ClassifierMixin, _RobustTreeBase):
             self.oct_binarize_mode_ = info.binarize_mode
             self.oct_lp_bound_is_certificate_ = info.lp_bound_is_certificate
             self.oct_train_ = "milp"
+            self.oct_accelerator_ = None
+            self.oct_device_ = None
+            self.oct_solver_ = info.mip_solver
             self._annotate_lift(X_enc, y_enc)
             return self
 
@@ -748,6 +774,9 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         oct_learn_steepness: bool = False,
         oct_split_steepness: Optional[float] = None,
         oct_hybrid_top_k: Optional[int] = None,
+        oct_accelerator: str = "auto",
+        oct_device: str = "auto",
+        oct_solver: str = "auto",
         random_state: Optional[int] = None,
     ):
         self.backend = backend
@@ -784,6 +813,9 @@ class RobustDecisionTreeRegressor(RegressorMixin, _RobustTreeBase):
         self.oct_learn_steepness = oct_learn_steepness
         self.oct_split_steepness = oct_split_steepness
         self.oct_hybrid_top_k = oct_hybrid_top_k
+        self.oct_accelerator = oct_accelerator
+        self.oct_device = oct_device
+        self.oct_solver = oct_solver
         self.random_state = random_state
 
     def fit(self, X, y, sample_weight=None):

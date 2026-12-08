@@ -38,8 +38,11 @@ dependencies = [
 [project.optional-dependencies]
 gosdt = ["gosdt>=1.0.0", "pandas>=2.0"]
 oct = ["scipy>=1.9"]
+torch = ["torch>=2.0"]
+mlx = ["mlx>=0.10; platform_system=='Darwin' and platform_machine=='arm64'"]
+accel = ["robust-decision-tree[torch,mlx]"]
 dev = ["pytest>=7", "pandas>=2.0", "build>=1.0", "twine>=4.0"]
-all = ["robust-decision-tree[gosdt,oct,dev]"]
+all = ["robust-decision-tree[gosdt,oct,torch,mlx,dev]"]
 
 [project.urls]
 Homepage = "https://github.com/ghostintheshellarise/RobustDecisionTree"

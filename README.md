@@ -35,6 +35,11 @@ pip install -e ".[gosdt]"
 # with OCT LP→MILP (SciPy HiGHS; often already present via sklearn)
 pip install -e ".[oct]"
 
+# optional soft-training accelerators (gradient / hybrid soft phase)
+pip install -e ".[torch]"   # CUDA / MPS / CPU via PyTorch
+pip install -e ".[mlx]"     # Apple Silicon Metal via MLX
+pip install -e ".[accel]"   # both torch + mlx extras
+
 # from a built wheel
 python -m build
 pip install dist/robust_decision_tree-*.whl
@@ -53,7 +58,20 @@ Extras:
 | --- | --- |
 | `gosdt` | `gosdt>=1.0`, `pandas` |
 | `oct` | `scipy>=1.9` (LP/MILP via HiGHS) |
+| `torch` | `torch>=2` for CUDA / MPS / CPU soft training |
+| `mlx` | `mlx` on Apple Silicon (Metal) for soft training |
+| `accel` | `torch` + `mlx` |
 | `dev` | `pytest`, `build`, `twine`, `pandas` |
+
+### OCT solvers vs accelerators
+
+| Stage | Default | Optional |
+| --- | --- | --- |
+| LP / MILP (`oct_train='milp'` or hybrid MILP phase) | SciPy **HiGHS** (CPU) via `oct_solver='auto'/'highs'` | Commercial MIP plugs deferred |
+| Soft gradient (`oct_train='gradient'` or hybrid soft phase) | **NumPy** Adam | **PyTorch** (`oct_accelerator='torch'`) or **MLX** (`'mlx'`) |
+
+Auto-select for soft training (`oct_accelerator='auto'`): MLX → Torch+CUDA → Torch+MPS → NumPy.
+Override with `oct_accelerator` / `oct_device`. After fit: `oct_accelerator_`, `oct_device_`, `oct_solver_`.
 
 ### Project URLs
 
@@ -186,12 +204,14 @@ Both greedy estimators accept `sample_weight` (Bagging / AdaBoost). GOSDT and
 OCT do **not** support `sample_weight`. OCT is binary classification only in
 v0.3; after fit it exposes `oct_lp_bound_`, `oct_mip_objective_`, `oct_gap_`,
 and soft-binarize flags (`oct_binarize`, `oct_soft_steepness`, `oct_soft_cutoff`).
-`oct_train="milp"` (default) is the certifying LP→MILP path.
-`oct_train="gradient"` differentiates the soft encoding and tree with Adam;
+`oct_train="milp"` (default) is the certifying LP→MILP path (HiGHS).
+`oct_train="gradient"` differentiates the soft encoding and tree with Adam
+on NumPy / Torch / MLX (`oct_accelerator`, `oct_device`);
 `predict` still hard-thresholds at 0.5 and does not carry an LP certificate.
 `oct_train="hybrid"` uses that gradient candidate as a restricted region
 (learned 0.5 cuts, optional `oct_hybrid_top_k`) and then runs LP→MILP to
-certify or improve it (`oct_lp_bound_`).
+certify or improve it (`oct_lp_bound_`). Soft phase may use Metal/CUDA;
+**MILP stays on CPU HiGHS**.
 Path review uses **lift** (support / confidence vs baseline) on complete trees;
 soft pruning is deferred — see `get_decision_paths` / `get_branch_lifts`.
 

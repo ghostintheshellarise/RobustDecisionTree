@@ -58,6 +58,7 @@ class OCTSolveInfo:
     lp_bound_is_certificate: bool = True
     incumbent_objective: Optional[float] = None
     certificate_scope: str = "formulation"
+    mip_solver: str = "highs"
 
 
 def _quantile_thresholds(col: np.ndarray, n_thresholds: int) -> np.ndarray:
@@ -625,6 +626,7 @@ def fit_oct_classifier(
     soft_cutoff: float = 0.5,
     lp_use_soft: bool = False,
     n_classes: int = 2,
+    solver: str = "auto",
 ) -> Tuple[Any, OCTSolveInfo, Dict[str, Any]]:
     """Fit a globally optimal shallow classification tree via LP then MILP.
 
@@ -635,12 +637,18 @@ def fit_oct_classifier(
     sees soft fractional encodings as a differentiable surrogate — informative,
     but **not** a rigorous dual bound for the hard-feature MIP.
 
+    ``solver`` selects the LP/MILP stack (default SciPy HiGHS). Soft/gradient
+    acceleration is separate (``oct_accelerator``).
+
     Returns
     -------
     tree : _Node
     info : OCTSolveInfo
     state : dict with binarization meta for interpretability
     """
+    from ._oct_accel import resolve_mip_solver
+
+    solver_choice = resolve_mip_solver(solver)
     Bounds, LinearConstraint, linprog, milp = _import_scipy_opt()
 
     if max_depth is None:
@@ -723,6 +731,7 @@ def fit_oct_classifier(
         soft_steepness=enc_info["soft_steepness"],
         lp_used_soft=use_soft_lp,
         lp_bound_is_certificate=not use_soft_lp,
+        mip_solver=solver_choice.name,
     )
     state = {
         "bin_meta": bin_meta,
@@ -730,6 +739,7 @@ def fit_oct_classifier(
         "X_soft_train_shape": X_soft.shape,
         "X_hard_train_shape": X_hard.shape,
         "feature_kinds": feature_kinds,
+        "mip_solver": solver_choice.name,
         "encode_info": enc_info,
         "X_soft_train": X_soft,
         "X_hard_train": X_hard,
@@ -779,6 +789,9 @@ def fit_hybrid_oct(
     time_limit: Optional[float] = 60.0,
     hybrid_top_k: Optional[int] = None,
     n_classes: int = 2,
+    accelerator: str = "auto",
+    device: str = "auto",
+    solver: str = "auto",
 ) -> Tuple[Any, OCTSolveInfo, Dict[str, Any]]:
     """Gradient candidate, then LP→MILP on the region that candidate defines.
 
@@ -787,12 +800,15 @@ def fit_hybrid_oct(
     best tree **on that restricted encoding**. ``hybrid_top_k`` further limits
     which genes each branch may test. An incumbent cut keeps the MILP from
     returning a worse objective than the gradient tree (SciPy HiGHS has no
-    primal warm-start vector).
+    primal warm-start vector). Soft gradient may use NumPy / Torch / MLX;
+    the MILP phase stays on SciPy HiGHS (CPU).
     """
+    from ._oct_accel import resolve_mip_solver
     from ._soft_oct import _softmax, fit_soft_oct
 
     if hybrid_top_k is not None and hybrid_top_k < 1:
         raise ValueError("oct_hybrid_top_k must be >= 1 or None")
+    solver_choice = resolve_mip_solver(solver)
 
     soft = fit_soft_oct(
         X,
@@ -807,6 +823,8 @@ def fit_hybrid_oct(
         learn_steepness=learn_steepness,
         random_state=random_state,
         n_classes=n_classes,
+        accelerator=accelerator,
+        device=device,
     )
     X = np.asarray(X, dtype=float)
     y_arr = np.asarray(y, dtype=float)
@@ -881,6 +899,7 @@ def fit_hybrid_oct(
         lp_bound_is_certificate=True,
         incumbent_objective=float(incumbent),
         certificate_scope=scope,
+        mip_solver=solver_choice.name,
     )
     state = {
         "bin_meta": bin_meta,
@@ -893,6 +912,9 @@ def fit_hybrid_oct(
         "X_hard_train": X_hard,
         "feature_logits": soft.feature_logits,
         "leaf_logits": soft.leaf_logits,
+        "accelerator": soft.accelerator,
+        "device": soft.device,
+        "mip_solver": solver_choice.name,
     }
     return tree, info, state
 

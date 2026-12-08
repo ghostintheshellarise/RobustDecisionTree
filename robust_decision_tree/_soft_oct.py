@@ -34,6 +34,8 @@ class SoftOCTFit:
     leaf_logits: np.ndarray
     binarize: str
     standardized: bool
+    accelerator: str = "numpy"
+    device: str = "cpu"
 
 
 def _squash(z: np.ndarray, kind: str) -> Tuple[np.ndarray, np.ndarray]:
@@ -241,8 +243,16 @@ def fit_soft_oct(
     learn_steepness: bool = False,
     random_state: Optional[int] = None,
     n_classes: int = 2,
+    accelerator: str = "auto",
+    device: str = "auto",
 ) -> SoftOCTFit:
-    """Gradient-train a soft tree and return the hardened ``_Node`` tree."""
+    """Gradient-train a soft tree and return the hardened ``_Node`` tree.
+
+    ``accelerator`` / ``device`` select NumPy, PyTorch, or MLX (see
+    ``_oct_accel.resolve_accelerator``). MILP certification is separate.
+    """
+    from ._oct_accel import resolve_accelerator
+
     if binarize not in ("sigmoid", "tanh"):
         raise ValueError(
             "oct_train='gradient' requires oct_binarize 'sigmoid' or 'tanh' "
@@ -257,6 +267,84 @@ def fit_soft_oct(
     if n_classes != 2:
         raise ValueError("gradient OCT supports binary classification only")
 
+    choice = resolve_accelerator(accelerator, device)
+    if choice.name == "torch":
+        from ._soft_oct_torch import fit_soft_oct_torch
+
+        soft = fit_soft_oct_torch(
+            X,
+            y,
+            max_depth=max_depth,
+            binarize=binarize,
+            soft_steepness=soft_steepness,
+            split_steepness=split_steepness,
+            complexity=complexity,
+            learning_rate=learning_rate,
+            max_iter=max_iter,
+            learn_steepness=learn_steepness,
+            random_state=random_state,
+            n_classes=n_classes,
+            device=choice.device,
+        )
+        soft.accelerator = choice.name
+        soft.device = choice.device
+        return soft
+    if choice.name == "mlx":
+        from ._soft_oct_mlx import fit_soft_oct_mlx
+
+        soft = fit_soft_oct_mlx(
+            X,
+            y,
+            max_depth=max_depth,
+            binarize=binarize,
+            soft_steepness=soft_steepness,
+            split_steepness=split_steepness,
+            complexity=complexity,
+            learning_rate=learning_rate,
+            max_iter=max_iter,
+            learn_steepness=learn_steepness,
+            random_state=random_state,
+            n_classes=n_classes,
+        )
+        soft.accelerator = choice.name
+        soft.device = choice.device
+        return soft
+
+    soft = _fit_soft_oct_numpy(
+        X,
+        y,
+        max_depth=max_depth,
+        binarize=binarize,
+        soft_steepness=soft_steepness,
+        split_steepness=split_steepness,
+        complexity=complexity,
+        learning_rate=learning_rate,
+        max_iter=max_iter,
+        learn_steepness=learn_steepness,
+        random_state=random_state,
+        n_classes=n_classes,
+    )
+    soft.accelerator = "numpy"
+    soft.device = "cpu"
+    return soft
+
+
+def _fit_soft_oct_numpy(
+    X: np.ndarray,
+    y: np.ndarray,
+    *,
+    max_depth: int = 2,
+    binarize: str = "sigmoid",
+    soft_steepness: float = 4.0,
+    split_steepness: Optional[float] = None,
+    complexity: float = 0.01,
+    learning_rate: float = 0.05,
+    max_iter: int = 200,
+    learn_steepness: bool = False,
+    random_state: Optional[int] = None,
+    n_classes: int = 2,
+) -> SoftOCTFit:
+    """NumPy Adam soft OCT (portable default / fallback)."""
     X_raw = np.asarray(X, dtype=float)
     y = np.asarray(y, dtype=float)
     if set(np.unique(y).tolist()) - {0.0, 1.0}:
@@ -351,4 +439,6 @@ def fit_soft_oct(
         leaf_logits=np.array(leaf_logits, copy=True),
         binarize=binarize,
         standardized=True,
+        accelerator="numpy",
+        device="cpu",
     )
