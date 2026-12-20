@@ -229,3 +229,19 @@ python examples/basic_usage.py
 - **Mutation paths → OCT** (`backend="oct"`): LP dual bound, MILP tree, soft encode, lift
   (SciPy HiGHS). See Project note `lp-mip-global-objective.md`.
 - **Elsewhere → GOSDT** (`backend="gosdt"`) when you want the DP sparse-tree package path.
+
+## License
+
+This project is licensed under the **MIT Non-Commercial License (MITNC)**.
+See [LICENSE](LICENSE).
+
+You may use, copy, modify, merge, publish, distribute, and sublicense the
+software for **non-commercial** purposes, provided you keep the copyright
+notice and this license notice in all copies or substantial portions.
+
+**Commercial use is forbidden.** Selling the software, incorporating it into
+a paid product or service, or otherwise exploiting it for commercial advantage
+requires a separate written license from the copyright holder.
+
+MITNC here means this repository's custom MIT-style non-commercial license.
+The SPDX License List has no MITNC identifier for MIT Non-Commercial terms.
